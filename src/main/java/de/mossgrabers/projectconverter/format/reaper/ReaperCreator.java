@@ -31,8 +31,10 @@ import com.bitwig.dawproject.BoolParameter;
 import com.bitwig.dawproject.Channel;
 import com.bitwig.dawproject.ContentType;
 import com.bitwig.dawproject.Lane;
+import com.bitwig.dawproject.Interpolation;
 import com.bitwig.dawproject.MetaData;
 import com.bitwig.dawproject.MixerRole;
+import com.bitwig.dawproject.Parameter;
 import com.bitwig.dawproject.Project;
 import com.bitwig.dawproject.RealParameter;
 import com.bitwig.dawproject.Scene;
@@ -224,7 +226,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         {
             // Find the master track and handle it separately - this is not stable since it requires
             // the name to be Master
-            final Track masterTrack = this.findMastertrack (mediaFiles, rootChunk, lanes);
+            final Track masterTrack = this.findMastertrack (mediaFiles, rootChunk, lanes, parameters);
             if (masterTrack == null)
                 this.notifier.logError ("IDS_NOTIFY_NO_MASTERTRACK_FOUND");
 
@@ -250,7 +252,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
     }
 
 
-    private Track findMastertrack (final IMediaFiles mediaFiles, final Chunk rootChunk, final List<Lane> lanes) throws IOException
+    private Track findMastertrack (final IMediaFiles mediaFiles, final Chunk rootChunk, final List<Lane> lanes, final Parameters parameters) throws IOException
     {
         Track mastertrack = null;
 
@@ -269,7 +271,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
             }
 
         if (mastertrack != null)
-            this.convertMaster (mediaFiles, mastertrack, rootChunk);
+            this.convertMaster (mediaFiles, mastertrack, rootChunk, parameters);
 
         // Wrap all other top level channels into a track
         for (int i = 0; i < lanes.size (); i++)
@@ -459,7 +461,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
      * @param rootChunk The root chunk to add the information
      * @throws IOException Units must be linear
      */
-    private void convertMaster (final IMediaFiles mediaFiles, final Track masterTrack, final Chunk rootChunk) throws IOException
+    private void convertMaster (final IMediaFiles mediaFiles, final Track masterTrack, final Chunk rootChunk, final Parameters parameters) throws IOException
     {
         if (masterTrack.channel == null)
             return;
@@ -480,7 +482,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         if (masterTrack.color != null)
             addNode (rootChunk, ReaperTags.MASTER_COLOR, Integer.toString (this.fromHexColor (masterTrack.color)));
 
-        this.convertDevices (mediaFiles, channel.devices, masterTrack.loaded == null || masterTrack.loaded.booleanValue (), rootChunk, ReaperTags.MASTER_CHUNK_FXCHAIN);
+        this.convertDevices (mediaFiles, channel.devices, masterTrack.loaded == null || masterTrack.loaded.booleanValue (), rootChunk, ReaperTags.MASTER_CHUNK_FXCHAIN, parameters);
     }
 
 
@@ -559,7 +561,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
      * @param fxChainName The name of the FX chain chunk
      * @throws IOException Could not create the VST chunks
      */
-    private void convertDevices (final IMediaFiles mediaFiles, final List<Device> devices, final boolean isTrackActive, final Chunk parentChunk, final String fxChainName) throws IOException
+    private void convertDevices (final IMediaFiles mediaFiles, final List<Device> devices, final boolean isTrackActive, final Chunk parentChunk, final String fxChainName, final Parameters parameters) throws IOException
     {
         if (devices == null || devices.isEmpty ())
             return;
@@ -568,9 +570,17 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
 
         for (final Device device: devices)
             if (device.state != null)
+            {
                 this.convertDevice (device, fxChunk, mediaFiles, isTrackActive);
+                if (device instanceof Vst2Plugin || device instanceof Vst3Plugin)
+                {
+                    final List<Node> nodes = fxChunk.getChildNodes ();
+                    final Node pluginNode = nodes.get (nodes.size () - 1);
+                    for (final Parameter parameter: device.automatedParameters)
+                        parameters.deviceParameters.put (parameter, new DeviceParameter (device, fxChunk, pluginNode));
+                }
+            }
     }
-
 
     /**
      * Assigns the data of one Device of a track to different Reaper settings.
@@ -599,8 +609,6 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
             // Note: AU plug-ins can be supported here but only necessary if there is another
             // project source format besides Reaper which supports AU (Bitwig does not).
             this.notifier.logError ("IDS_NOTIFY_PLUGIN_TYPE_NOT_SUPPORTED", device.getClass ().getName ());
-
-        // TODO convert VST parameter envelopes -> needs parameter ID fix from Bitwig export
     }
 
 
@@ -756,7 +764,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         addNode (trackChunk, ReaperTags.TRACK_MUTE_SOLO, Integer.toString (state));
 
         // Convert all FX devices
-        this.convertDevices (mediaFiles, channel.devices, track.loaded == null || track.loaded.booleanValue (), trackChunk, ReaperTags.CHUNK_FXCHAIN);
+        this.convertDevices (mediaFiles, channel.devices, track.loaded == null || track.loaded.booleanValue (), trackChunk, ReaperTags.CHUNK_FXCHAIN, parameters);
     }
 
 
@@ -1243,6 +1251,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
     private void convertLanes (final Chunk rootOrItemChunk, final Parameters parameters, final Track ownerTrack, final Lanes lanes, final Project project, final Track masterTrack, final boolean arrangementIsBeats)
     {
         final Track track = lanes.track == null ? ownerTrack : lanes.track;
+        final boolean lanesIsBeats = TimeUtils.updateIsBeats (lanes, arrangementIsBeats);
         final Chunk trackChunk = track == masterTrack ? rootOrItemChunk : parameters.chunkMapping.get (track);
         // Note: it is null for folder tracks which cannot contain clips in Reaper
         if (trackChunk == null)
@@ -1250,7 +1259,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
 
         for (final Timeline trackTimeline: lanes.lanes)
         {
-            final boolean timelineIsBeats = TimeUtils.updateIsBeats (trackTimeline, arrangementIsBeats);
+            final boolean timelineIsBeats = TimeUtils.updateIsBeats (trackTimeline, lanesIsBeats);
 
             // TODO these envelopes might be MIDI envelopes and need to be integrated
             // into the MIDI clips. To complicate it, the envelopes are after the clips
@@ -1259,7 +1268,9 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
             // points/target
             switch (trackTimeline)
             {
-                case final Points trackEnvelope -> handleEnvelopeParameter (project, masterTrack, track, trackChunk, trackEnvelope, timelineIsBeats, parameters);
+                case final Points trackEnvelope -> this.handleEnvelopeParameter (project, masterTrack, track, trackChunk, trackEnvelope, timelineIsBeats, parameters);
+
+                case final Lanes nestedLanes -> this.convertLanes (rootOrItemChunk, parameters, track, nestedLanes, project, masterTrack, timelineIsBeats);
 
                 case final Clips clips -> {
                     final ParentClip parentClip = new ParentClip ();
@@ -1345,11 +1356,26 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
     }
 
 
-    private static void handleEnvelopeParameter (final Project project, final Track masterTrack, final Track track, final Chunk trackChunk, final Points envelope, final boolean sourceIsBeats, final Parameters parameters)
+    private void handleEnvelopeParameter (final Project project, final Track masterTrack, final Track track, final Chunk trackChunk, final Points envelope, final boolean sourceIsBeats, final Parameters parameters)
     {
-        if (track.channel == null)
+        if (track.channel == null || envelope.target == null || envelope.target.parameter == null)
             return;
         final Channel channel = track.channel;
+
+        final DeviceParameter deviceParameter = parameters.deviceParameters.get (envelope.target.parameter);
+        if (deviceParameter != null)
+        {
+            this.createDeviceEnvelope (project, deviceParameter, envelope, sourceIsBeats, parameters);
+            return;
+        }
+        if (channel.devices != null)
+            for (final Device device: channel.devices)
+                if (device.automatedParameters.contains (envelope.target.parameter))
+                {
+                    final Integer id = envelope.target.parameter.parameterID;
+                    this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", device.deviceName, id == null ? "?" : id.toString ());
+                    return;
+                }
 
         // Track Volume Parameter
         if (channel.volume == envelope.target.parameter)
@@ -1402,6 +1428,72 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
             parameters.signatureEnvelope = envelope;
     }
 
+
+    private void createDeviceEnvelope (final Project project, final DeviceParameter mapping, final Points envelope, final boolean sourceIsBeats, final Parameters parameters)
+    {
+        final Parameter parameter = envelope.target.parameter;
+        final String id = parameter.parameterID == null ? "?" : parameter.parameterID.toString ();
+        if (!(parameter instanceof final RealParameter realParameter) ||
+            parameter.parameterID == null || mapping.device instanceof Vst2Plugin && parameter.parameterID.intValue () < 0 ||
+            realParameter.unit != Unit.NORMALIZED && realParameter.unit != Unit.LINEAR ||
+            envelope.unit != null && envelope.unit != Unit.NORMALIZED && envelope.unit != Unit.LINEAR ||
+            realParameter.unit == Unit.LINEAR && (realParameter.min == null || realParameter.max == null) ||
+            realParameter.min != null && realParameter.min.doubleValue () != 0 ||
+            realParameter.max != null && realParameter.max.doubleValue () != 1 ||
+            sourceIsBeats && hasTempoAutomation (project))
+        {
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+
+        for (final Point point: envelope.points)
+            if (!(point instanceof final RealPoint realPoint) || realPoint.time == null || realPoint.value == null ||
+                !Double.isFinite (realPoint.time.doubleValue ()) || !Double.isFinite (realPoint.value.doubleValue ()) ||
+                realPoint.value.doubleValue () < 0 || realPoint.value.doubleValue () > 1)
+            {
+                this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+                return;
+            }
+
+        final Chunk chunk = new Chunk ();
+        // REAPER resolves VST3 IDs on load; an invalid index avoids targeting parameter 0 if
+        // the plug-in does not contain the ID.
+        final String identifier = mapping.device instanceof Vst3Plugin ? Integer.MAX_VALUE + ":" + id : id;
+        setNode (chunk, ReaperTags.FXCHAIN_PARAMETER_ENVELOPE, identifier, "0", "1", "0.5");
+        addNode (chunk, "ACT", "1", "-1");
+        addNode (chunk, "VIS", "1", "1", "1");
+        for (final Point point: envelope.points)
+        {
+            final RealPoint realPoint = (RealPoint) point;
+            final Double position = handleTime (realPoint.time, sourceIsBeats, parameters);
+            addNode (chunk, ReaperTags.ENVELOPE_POINT, position.toString (), realPoint.value.toString (), realPoint.interpolation == Interpolation.LINEAR ? "0" : "1");
+        }
+        final List<Node> nodes = mapping.fxChain.getChildNodes ();
+        nodes.add (nodes.indexOf (mapping.pluginNode) + 1, chunk);
+    }
+
+
+    private static boolean hasTempoAutomation (final Project project)
+    {
+        return project.arrangement != null && (project.arrangement.tempoAutomation != null ||
+            project.transport != null && project.transport.tempo != null && hasTempoAutomation (project.arrangement.lanes, project.transport.tempo));
+    }
+
+
+    private static boolean hasTempoAutomation (final Lanes lanes, final Parameter tempo)
+    {
+        if (lanes == null)
+            return false;
+        for (final Timeline timeline: lanes.lanes)
+        {
+            if (timeline instanceof final Points points && points.target != null && points.target.parameter == tempo)
+                return true;
+            if (timeline instanceof final Lanes nested && hasTempoAutomation (nested, tempo))
+                return true;
+        }
+        return false;
+    }
+    
 
     private static void createEnvelope (final Chunk trackChunk, final String envelopeName, final Points trackEnvelope, final boolean interpolate, final boolean sourceIsBeats, final Parameters parameters)
     {
@@ -1749,6 +1841,11 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         private final Map<Track, Chunk>   chunkMapping   = new HashMap<> ();
         private final Map<Channel, Track> channelMapping = new HashMap<> ();
         private final Map<Track, Integer> trackMapping   = new HashMap<> ();
+        private final Map<Parameter, DeviceParameter> deviceParameters = new HashMap<> ();
+    }
+
+    private record DeviceParameter (Device device, Chunk fxChain, Node pluginNode)
+    {
     }
 
 

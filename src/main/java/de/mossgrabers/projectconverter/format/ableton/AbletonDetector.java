@@ -350,7 +350,30 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 project.arrangement.lanes.lanes.add (trackLane);
             }
         }
+        // 3. Recupero plugin / VST3 dalla MainTrack (Master)
+        final NodeList mainTrackNodes = root.getElementsByTagName ("MainTrack");
+        if (mainTrackNodes.getLength () > 0)
+        {
+            final Element mainTrackElem = (Element) mainTrackNodes.item (0);
 
+            final Track masterTrack = new Track ();
+            masterTrack.name = "Master";
+            masterTrack.contentType = new ContentType[] { ContentType.AUDIO };
+            masterTrack.channel = new Channel ();
+            masterTrack.channel.name = "Master";
+            masterTrack.channel.role = MixerRole.MASTER;
+            masterTrack.channel.audioChannels = Integer.valueOf (2);
+            masterTrack.channel.devices = new ArrayList<> ();
+
+            parseTrackMixer (mainTrackElem, masterTrack.channel, "Master");
+            parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles);
+
+            if (!masterTrack.channel.devices.isEmpty ())
+            {
+                project.structure.add (masterTrack);
+                System.out.println ("[DEBUG-FLOW] Master track aggiunta con " + masterTrack.channel.devices.size () + " plugin VST3.");
+            }
+        }
         return container;
     }
 

@@ -620,75 +620,141 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         return data;
     }
 
-    private void parseMidiClips (final Element trackElem, final Clips trackClips, final String trackName)
+    private Element findDirectChildElement (final Element parent, final String tagName)
     {
-        final NodeList midiClips = trackElem.getElementsByTagName ("MidiClip");
-        for (int j = 0; j < midiClips.getLength (); j++)
+        for (int i = 0; i < parent.getChildNodes ().getLength (); i++)
         {
-            final Element clipElem = (Element) midiClips.item (j);
+            if (parent.getChildNodes ().item (i) instanceof Element)
+            {
+                final Element child = (Element) parent.getChildNodes ().item (i);
+                if (tagName.equals (child.getTagName ()))
+                    return child;
+            }
+        }
+        return null;
+    }
+
+    private Double parseOptionalDoubleChild (final Element parent, final String tagName)
+    {
+        final Element elem = findDirectChildElement (parent, tagName);
+        if (elem != null && elem.hasAttribute ("Value"))
+            return Double.valueOf (Double.parseDouble (elem.getAttribute ("Value")));
+        return null;
+    }
+
+    private List<Element> getMainLaneMidiClips (final Element trackElem)
+    {
+        final List<Element> result = new ArrayList<> ();
+
+        final Element deviceChain = findDirectChildElement (trackElem, "DeviceChain");
+        final Element mainSequencer = deviceChain != null ? findDirectChildElement (deviceChain, "MainSequencer") : null;
+        final Element clipTimeable = mainSequencer != null ? findDirectChildElement (mainSequencer, "ClipTimeable") : null;
+        final Element arrangerAutomation = clipTimeable != null ? findDirectChildElement (clipTimeable, "ArrangerAutomation") : null;
+        final Element eventsElem = arrangerAutomation != null ? findDirectChildElement (arrangerAutomation, "Events") : null;
+
+        if (eventsElem != null)
+        {
+            for (int i = 0; i < eventsElem.getChildNodes ().getLength (); i++)
+            {
+                if (eventsElem.getChildNodes ().item (i) instanceof Element)
+                {
+                    final Element child = (Element) eventsElem.getChildNodes ().item (i);
+                    if ("MidiClip".equals (child.getTagName ()))
+                        result.add (child);
+                }
+            }
+            return result;
+        }
+
+        // Fallback solo se la struttura MainSequencer/ClipTimeable/ArrangerAutomation/Events non è presente
+        final NodeList fallbackList = trackElem.getElementsByTagName ("MidiClip");
+        for (int i = 0; i < fallbackList.getLength (); i++)
+            result.add ((Element) fallbackList.item (i));
+
+        return result;
+    }
+
+    private void parseMidiClips (final Element trackElem, final Clips trackClips, final String trackName)
+
+    {
+        final List<Element> midiClips = getMainLaneMidiClips (trackElem);
+        for (int j = 0; j < midiClips.size (); j++)
+        {
+            final Element clipElem = midiClips.get (j);
 
             if (!clipElem.hasAttribute ("Time"))
                 continue;
 
-            double timeBeats = Double.parseDouble (clipElem.getAttribute ("Time"));
+            final double timeBeats = Double.parseDouble (clipElem.getAttribute ("Time"));
             if (timeBeats < 0)
                 continue;
 
             double currentStart = timeBeats;
             double currentEnd = timeBeats + 4.0;
 
-            Element startElem = (Element) clipElem.getElementsByTagName ("CurrentStart").item (0);
-            if (startElem != null && startElem.hasAttribute ("Value"))
-                currentStart = Double.parseDouble (startElem.getAttribute ("Value"));
+            final Double parsedStart = parseOptionalDoubleChild (clipElem, "CurrentStart");
+            if (parsedStart != null)
+                currentStart = parsedStart.doubleValue ();
 
-            Element endElem = (Element) clipElem.getElementsByTagName ("CurrentEnd").item (0);
-            if (endElem != null && endElem.hasAttribute ("Value"))
-                currentEnd = Double.parseDouble (endElem.getAttribute ("Value"));
+            final Double parsedEnd = parseOptionalDoubleChild (clipElem, "CurrentEnd");
+            if (parsedEnd != null)
+                currentEnd = parsedEnd.doubleValue ();
 
-            double clipDurationBeats = Math.max (0.001, currentEnd - currentStart);
+            final double clipDurationBeats = Math.max (0.001, currentEnd - currentStart);
 
             double loopStart = 0.0;
             double loopEnd = clipDurationBeats;
+            boolean hasLoopStart = false;
+            boolean hasLoopEnd = false;
             boolean isLoopOn = false;
 
-            final NodeList loopNodes = clipElem.getElementsByTagName ("Loop");
-            if (loopNodes.getLength () > 0)
+            Element loopElem = findDirectChildElement (clipElem, "Loop");
+            if (loopElem == null)
             {
-                Element loopElem = (Element) loopNodes.item (0);
-                Element loopOnElem = (Element) loopElem.getElementsByTagName ("LoopOn").item (0);
+                final NodeList loopNodes = clipElem.getElementsByTagName ("Loop");
+                if (loopNodes.getLength () > 0)
+                    loopElem = (Element) loopNodes.item (0);
+            }
+
+            if (loopElem != null)
+            {
+                final Element loopOnElem = findDirectChildElement (loopElem, "LoopOn");
                 if (loopOnElem != null && loopOnElem.hasAttribute ("Value"))
                     isLoopOn = Boolean.parseBoolean (loopOnElem.getAttribute ("Value"));
 
-                Element loopStartElem = (Element) loopElem.getElementsByTagName ("LoopStart").item (0);
-                if (loopStartElem != null && loopStartElem.hasAttribute ("Value"))
-                    loopStart = Double.parseDouble (loopStartElem.getAttribute ("Value"));
+                final Double parsedLoopStart = parseOptionalDoubleChild (loopElem, "LoopStart");
+                if (parsedLoopStart != null)
+                {
+                    loopStart = parsedLoopStart.doubleValue ();
+                    hasLoopStart = true;
+                }
 
-                Element loopEndElem = (Element) loopElem.getElementsByTagName ("LoopEnd").item (0);
-                if (loopEndElem != null && loopEndElem.hasAttribute ("Value"))
-                    loopEnd = Double.parseDouble (loopEndElem.getAttribute ("Value"));
+                final Double parsedLoopEnd = parseOptionalDoubleChild (loopElem, "LoopEnd");
+                if (parsedLoopEnd != null)
+                {
+                    loopEnd = parsedLoopEnd.doubleValue ();
+                    hasLoopEnd = true;
+                }
             }
 
             String clipName = "MIDI Clip " + (j + 1);
-            final NodeList nameList = clipElem.getElementsByTagName ("Name");
-            if (nameList.getLength () > 0)
-            {
-                Element nameElem = (Element) nameList.item (0);
-                if (nameElem.hasAttribute ("Value"))
-                    clipName = nameElem.getAttribute ("Value");
-            }
+            final Element nameElem = findDirectChildElement (clipElem, "Name");
+            if (nameElem != null && nameElem.hasAttribute ("Value"))
+                clipName = nameElem.getAttribute ("Value");
 
             final Clip clip = new Clip ();
             clip.name = clipName;
             clip.time = currentStart;
             clip.duration = Double.valueOf (clipDurationBeats);
             clip.contentTimeUnit = TimeUnit.BEATS;
-            clip.playStart = Double.valueOf (loopStart);
-            clip.playStop = Double.valueOf (loopEnd);
 
-            if (isLoopOn)
+            final boolean effectiveLoop = isLoopOn && hasLoopStart && hasLoopEnd && loopEnd > loopStart;
+            if (effectiveLoop)
             {
                 clip.loopStart = Double.valueOf (loopStart);
                 clip.loopEnd = Double.valueOf (loopEnd);
+                clip.playStart = Double.valueOf (loopStart);
+                clip.playStop = Double.valueOf (loopEnd);
             }
 
             final Notes notesContent = new Notes ();
@@ -701,11 +767,15 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 {
                     final Element keyTrackElem = (Element) keyTrackList.item (k);
                     int midiKey = 60;
-                    Element midiKeyElem = (Element) keyTrackElem.getElementsByTagName ("MidiKey").item (0);
+                    final Element midiKeyElem = findDirectChildElement (keyTrackElem, "MidiKey");
                     if (midiKeyElem != null && midiKeyElem.hasAttribute ("Value"))
                         midiKey = Integer.parseInt (midiKeyElem.getAttribute ("Value"));
 
-                    final NodeList noteEvents = keyTrackElem.getElementsByTagName ("MidiNoteEvent");
+                    final Element notesElem = findDirectChildElement (keyTrackElem, "Notes");
+                    final NodeList noteEvents = notesElem != null
+                        ? notesElem.getElementsByTagName ("MidiNoteEvent")
+                        : keyTrackElem.getElementsByTagName ("MidiNoteEvent");
+
                     for (int n = 0; n < noteEvents.getLength (); n++)
                     {
                         final Element noteEvent = (Element) noteEvents.item (n);
@@ -728,7 +798,17 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
 
             clip.content = notesContent;
             trackClips.clips.add (clip);
-            System.out.println ("[DEBUG-FLOW] Clip MIDI aggiunta a traccia " + trackName + ": " + clipName + " time=" + currentStart + " dur=" + clipDurationBeats + " noteCount=" + notesContent.notes.size ());
+            System.out.println ("[DEBUG-MIDI] traccia=" + trackName
+                + " | clip=" + clipName
+                + " | time=" + clip.time
+                + " | dur=" + clip.duration
+                + " | loopOn=" + isLoopOn
+                + " | effectiveLoop=" + effectiveLoop
+                + " | loopStart=" + clip.loopStart
+                + " | loopEnd=" + clip.loopEnd
+                + " | playStart=" + clip.playStart
+                + " | playStop=" + clip.playStop
+                + " | notes=" + notesContent.notes.size ());
         }
     }
 
@@ -768,52 +848,90 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         notesContent.notes.add (note);
     }
 
+    private List<Element> getMainLaneAudioClips (final Element trackElem)
+    {
+        final List<Element> result = new ArrayList<> ();
+
+        final Element deviceChain = findDirectChildElement (trackElem, "DeviceChain");
+        final Element mainSequencer = deviceChain != null ? findDirectChildElement (deviceChain, "MainSequencer") : null;
+        final Element sampleElem = mainSequencer != null ? findDirectChildElement (mainSequencer, "Sample") : null;
+        final Element arrangerAutomation = sampleElem != null ? findDirectChildElement (sampleElem, "ArrangerAutomation") : null;
+        final Element eventsElem = arrangerAutomation != null ? findDirectChildElement (arrangerAutomation, "Events") : null;
+
+        if (eventsElem != null)
+        {
+            for (int i = 0; i < eventsElem.getChildNodes ().getLength (); i++)
+            {
+                if (eventsElem.getChildNodes ().item (i) instanceof Element)
+                {
+                    final Element child = (Element) eventsElem.getChildNodes ().item (i);
+                    if ("AudioClip".equals (child.getTagName ()))
+                        result.add (child);
+                }
+            }
+            return result;
+        }
+
+        // Fallback solo se la struttura MainSequencer/Sample/ArrangerAutomation/Events non è presente
+        final NodeList fallbackList = trackElem.getElementsByTagName ("AudioClip");
+        for (int i = 0; i < fallbackList.getLength (); i++)
+            result.add ((Element) fallbackList.item (i));
+
+        return result;
+    }
+
     private void parseAudioClips (final Element trackElem, final Clips trackClips, final String trackName, final double tempo, final File sourceFile, final AbletonMediaFiles mediaFiles, final DawProjectContainer container)
     {
-        final NodeList audioClips = trackElem.getElementsByTagName ("AudioClip");
-        for (int j = 0; j < audioClips.getLength (); j++)
+        final List<Element> audioClips = getMainLaneAudioClips (trackElem);
+        for (int j = 0; j < audioClips.size (); j++)
         {
-            final Element clipElem = (Element) audioClips.item (j);
+            final Element clipElem = audioClips.get (j);
 
             if (!clipElem.hasAttribute ("Time"))
                 continue;
 
-            double timeBeats = Double.parseDouble (clipElem.getAttribute ("Time"));
+            final double timeBeats = Double.parseDouble (clipElem.getAttribute ("Time"));
             if (timeBeats < 0)
                 continue;
 
             double currentStart = timeBeats;
             double currentEnd = timeBeats;
 
-            Element startElem = (Element) clipElem.getElementsByTagName ("CurrentStart").item (0);
-            if (startElem != null && startElem.hasAttribute ("Value"))
-                currentStart = Double.parseDouble (startElem.getAttribute ("Value"));
+            final Double parsedStart = parseOptionalDoubleChild (clipElem, "CurrentStart");
+            if (parsedStart != null)
+                currentStart = parsedStart.doubleValue ();
 
-            Element endElem = (Element) clipElem.getElementsByTagName ("CurrentEnd").item (0);
-            if (endElem != null && endElem.hasAttribute ("Value"))
-                currentEnd = Double.parseDouble (endElem.getAttribute ("Value"));
+            final Double parsedEnd = parseOptionalDoubleChild (clipElem, "CurrentEnd");
+            if (parsedEnd != null)
+                currentEnd = parsedEnd.doubleValue ();
 
-            double clipDurationBeats = Math.max (0.001, currentEnd - currentStart);
+            final double clipDurationBeats = Math.max (0.001, currentEnd - currentStart);
 
             double loopStart = 0.0;
             double outMarkerSeconds = clipDurationBeats * (60.0 / tempo);
             boolean isLoopOn = false;
 
-            final NodeList loopNodes = clipElem.getElementsByTagName ("Loop");
-            if (loopNodes.getLength () > 0)
+            Element loopElem = findDirectChildElement (clipElem, "Loop");
+            if (loopElem == null)
             {
-                Element loopElem = (Element) loopNodes.item (0);
-                Element loopOnElem = (Element) loopElem.getElementsByTagName ("LoopOn").item (0);
+                final NodeList loopNodes = clipElem.getElementsByTagName ("Loop");
+                if (loopNodes.getLength () > 0)
+                    loopElem = (Element) loopNodes.item (0);
+            }
+
+            if (loopElem != null)
+            {
+                final Element loopOnElem = findDirectChildElement (loopElem, "LoopOn");
                 if (loopOnElem != null && loopOnElem.hasAttribute ("Value"))
                     isLoopOn = Boolean.parseBoolean (loopOnElem.getAttribute ("Value"));
 
-                Element loopStartElem = (Element) loopElem.getElementsByTagName ("LoopStart").item (0);
-                if (loopStartElem != null && loopStartElem.hasAttribute ("Value"))
-                    loopStart = Double.parseDouble (loopStartElem.getAttribute ("Value"));
+                final Double parsedLoopStart = parseOptionalDoubleChild (loopElem, "LoopStart");
+                if (parsedLoopStart != null)
+                    loopStart = parsedLoopStart.doubleValue ();
 
-                Element outMarkerElem = (Element) loopElem.getElementsByTagName ("OutMarker").item (0);
-                if (outMarkerElem != null && outMarkerElem.hasAttribute ("Value"))
-                    outMarkerSeconds = Double.parseDouble (outMarkerElem.getAttribute ("Value"));
+                final Double parsedOutMarker = parseOptionalDoubleChild (loopElem, "OutMarker");
+                if (parsedOutMarker != null)
+                    outMarkerSeconds = parsedOutMarker.doubleValue ();
             }
 
             int sampleRate = 44100;
@@ -821,19 +939,19 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             final NodeList sampleRefs = clipElem.getElementsByTagName ("SampleRef");
             if (sampleRefs.getLength () > 0)
             {
-                Element sampleRef = (Element) sampleRefs.item (0);
-                Element srElem = (Element) sampleRef.getElementsByTagName ("DefaultSampleRate").item (0);
+                final Element sampleRef = (Element) sampleRefs.item (0);
+                final Element srElem = (Element) sampleRef.getElementsByTagName ("DefaultSampleRate").item (0);
                 if (srElem != null && srElem.hasAttribute ("Value"))
                     sampleRate = Integer.parseInt (srElem.getAttribute ("Value"));
 
-                Element fileRef = (Element) sampleRef.getElementsByTagName ("FileRef").item (0);
+                final Element fileRef = (Element) sampleRef.getElementsByTagName ("FileRef").item (0);
                 if (fileRef != null)
                 {
-                    Element pathElem = (Element) fileRef.getElementsByTagName ("Path").item (0);
+                    final Element pathElem = (Element) fileRef.getElementsByTagName ("Path").item (0);
                     if (pathElem != null && pathElem.hasAttribute ("Value"))
                     {
-                        String path = pathElem.getAttribute ("Value");
-                        File mediaFile = mediaFiles.resolvePath (path, sourceFile);
+                        final String path = pathElem.getAttribute ("Value");
+                        final File mediaFile = mediaFiles.resolvePath (path, sourceFile);
                         if (mediaFile != null)
                         {
                             mediaID = "samples/" + mediaFile.getName ();
@@ -844,25 +962,30 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 }
             }
 
+            final double secondsPerBeat = 60.0 / tempo;
+            final double clipDurationSeconds = clipDurationBeats * secondsPerBeat;
+            final double playStartSeconds = Math.max (0.0, loopStart * secondsPerBeat);
+            final double playStopSeconds = playStartSeconds + clipDurationSeconds;
+
             final Clip clip = new Clip ();
             clip.name = "Clip " + (j + 1);
             clip.time = currentStart;
             clip.duration = Double.valueOf (clipDurationBeats);
             clip.contentTimeUnit = TimeUnit.SECONDS;
-            clip.playStart = Double.valueOf (loopStart);
-            clip.playStop = Double.valueOf (outMarkerSeconds);
+            clip.playStart = Double.valueOf (playStartSeconds);
+            clip.playStop = Double.valueOf (playStopSeconds);
 
             if (isLoopOn)
             {
-                clip.loopStart = Double.valueOf (loopStart);
-                clip.loopEnd = Double.valueOf (outMarkerSeconds);
+                clip.loopStart = Double.valueOf (playStartSeconds);
+                clip.loopEnd = Double.valueOf (playStopSeconds);
             }
 
             final Audio audioContent = new Audio ();
             audioContent.timeUnit = TimeUnit.SECONDS;
             audioContent.sampleRate = sampleRate;
             audioContent.channels = 2;
-            audioContent.duration = outMarkerSeconds;
+            audioContent.duration = Math.max (playStopSeconds, outMarkerSeconds);
 
             if (mediaID != null)
             {
@@ -873,7 +996,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
 
             clip.content = audioContent;
             trackClips.clips.add (clip);
-            System.out.println ("[DEBUG-FLOW] Clip Audio aggiunta a traccia " + trackName + ": time=" + currentStart + " durBeats=" + clipDurationBeats);
+            System.out.println ("[DEBUG-FLOW] Clip Audio aggiunta a traccia " + trackName + ": time=" + currentStart + " durBeats=" + clipDurationBeats + " playStartSec=" + playStartSeconds);
         }
     }
 }

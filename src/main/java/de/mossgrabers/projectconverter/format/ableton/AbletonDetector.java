@@ -14,7 +14,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.text.ParseException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,7 +22,6 @@ import java.util.zip.GZIPInputStream;
 import de.mossgrabers.projectconverter.INotifier;
 import de.mossgrabers.projectconverter.core.AbstractCoreTask;
 import de.mossgrabers.projectconverter.core.DawProjectContainer;
-import de.mossgrabers.projectconverter.core.IMediaFiles;
 import de.mossgrabers.projectconverter.core.ISourceFormat;
 import de.mossgrabers.projectconverter.core.TimeUtils;
 import de.mossgrabers.projectconverter.vst.Vst3Preset;
@@ -48,9 +46,9 @@ import com.bitwig.dawproject.MixerRole;
 import com.bitwig.dawproject.ContentType;
 import com.bitwig.dawproject.Arrangement;
 import com.bitwig.dawproject.FileReference;
+import com.bitwig.dawproject.Interpolation;
 import com.bitwig.dawproject.BoolParameter;
 import com.bitwig.dawproject.Unit;
-import com.bitwig.dawproject.device.Device;
 import com.bitwig.dawproject.device.DeviceRole;
 import com.bitwig.dawproject.device.Vst3Plugin;
 import com.bitwig.dawproject.timeline.Lanes;
@@ -67,13 +65,11 @@ import com.bitwig.dawproject.Transport;
 import com.bitwig.dawproject.timeline.Points;
 import com.bitwig.dawproject.timeline.Markers;
 
-import com.bitwig.dawproject.Parameter;
-import com.bitwig.dawproject.RealParameter;
+
 import com.bitwig.dawproject.timeline.AutomationTarget;
-import com.bitwig.dawproject.timeline.Point;
-import com.bitwig.dawproject.timeline.Points;
 import com.bitwig.dawproject.timeline.RealPoint;
-import com.bitwig.dawproject.timeline.TimeUnit;
+import com.bitwig.dawproject.timeline.AutomationTarget;
+import com.bitwig.dawproject.timeline.RealPoint;
 
 
 /**
@@ -178,6 +174,21 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         return name;
     }
 
+    private static final class VstParamMapping
+    {
+        private final RealParameter parameter;
+        private final double min;
+        private final double max;
+
+        private VstParamMapping (final RealParameter parameter, final double min, final double max)
+        {
+            this.parameter = parameter;
+            this.min = min;
+            this.max = max;
+        }
+    }
+
+
     private DawProjectContainer parseAbletonXml (final Document doc, final File sourceFile) throws IOException
     {
         final Element root = doc.getDocumentElement ();
@@ -222,7 +233,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         TimeUtils.setTimeUnit (project.arrangement.lanes, false);
 
         project.arrangement.timeSignatureAutomation = new Points ();
-        project.arrangement.tempoAutomation = new Points ();
+        project.arrangement.tempoAutomation = null;
         project.arrangement.markers = new Markers ();
 
         // 2. Recupero nodi traccia effettivi
@@ -309,8 +320,9 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             trackClips.timeUnit = TimeUnit.BEATS;
             trackLane.lanes.add (trackClips);
 
-            // Parsing Plugins / VST3
-            parseTrackDevices (trackElem, track, trackIndex, mediaFiles);
+            // Parsing Plugins / VST3 + raccolta mapping parametri VST3
+            final Map<String, VstParamMapping> vstParamMappings = new HashMap<> ();
+            parseTrackDevices (trackElem, track, trackIndex, mediaFiles, vstParamMappings);
 
             if (isMidi)
             {
@@ -321,8 +333,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 parseAudioClips (trackElem, trackClips, trackName, tempo, sourceFile, mediaFiles, container);
             }
 
-            // Parsing Automazioni Volume / Pan di traccia
-            parseTrackEnvelopes (trackElem, trackLane, track.channel, targetIdToParam, trackName);
+            // Parsing Automazioni Volume / Pan e parametri VST3 di traccia
+            parseTrackEnvelopes (trackElem, trackLane, track.channel, targetIdToParam, vstParamMappings, trackName);
 
             // Mappatura Id e ParentGroupId
             idToTrackMap.put (trackId, track);
@@ -379,7 +391,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             masterTrack.channel.devices = new ArrayList<> ();
 
             parseTrackMixer (mainTrackElem, masterTrack.channel, "Master", null);
-            parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles);
+            parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles, null);
 
             if (!masterTrack.channel.devices.isEmpty ())
             {
@@ -491,12 +503,25 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
     }
 
-    private void parseTrackEnvelopes (final Element trackElem, final Lanes trackLane, final Channel channel, final Map<String, RealParameter> targetIdToParam, final String trackName)
+    private void parseTrackEnvelopes (final Element trackElem,
+                                      final Lanes trackLane,
+                                      final Channel channel,
+                                      final Map<String, RealParameter> targetIdToParam,
+                                      final Map<String, VstParamMapping> vstParamMappings,
+                                      final String trackName)
     {
-        if (targetIdToParam == null || targetIdToParam.isEmpty ())
-            return;
+        final boolean hasMixerTargets = targetIdToParam != null && !targetIdToParam.isEmpty ();
+        final boolean hasVstTargets = vstParamMappings != null && !vstParamMappings.isEmpty ();
 
         final NodeList envelopesList = trackElem.getElementsByTagName ("AutomationEnvelope");
+        if (envelopesList.getLength () > 0 && !hasMixerTargets && !hasVstTargets)
+        {
+            System.out.println ("[DEBUG-FLOW] Traccia '" + trackName + "' ha " + envelopesList.getLength () + " AutomationEnvelope ma nessun target registrato.");
+            return;
+        }
+        if (!hasMixerTargets && !hasVstTargets)
+            return;
+
         for (int i = 0; i < envelopesList.getLength (); i++)
         {
             final Element envElem = (Element) envelopesList.item (i);
@@ -507,12 +532,22 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 continue;
 
             final String pointeeId = pointeeElem.getAttribute ("Value").trim ();
-            final RealParameter targetParam = targetIdToParam.get (pointeeId);
+
+            RealParameter targetParam = hasMixerTargets ? targetIdToParam.get (pointeeId) : null;
+            final VstParamMapping vstMapping = (targetParam == null && hasVstTargets) ? vstParamMappings.get (pointeeId) : null;
+            if (vstMapping != null)
+                targetParam = vstMapping.parameter;
+
             if (targetParam == null)
+            {
+                System.out.println ("[DEBUG-FLOW] Envelope su '" + trackName + "' con PointeeId=" + pointeeId + " non associata a mixer o VST3.");
                 continue;
+            }
 
             final Points envelope = new Points ();
             envelope.timeUnit = TimeUnit.BEATS;
+            if (vstMapping != null)
+                envelope.unit = Unit.NORMALIZED;
             if (envelope.target == null)
                 envelope.target = new AutomationTarget ();
             envelope.target.parameter = targetParam;
@@ -529,7 +564,14 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                     continue;
 
                 double eventValue = Double.parseDouble (fe.getAttribute ("Value"));
-                if (channel.pan != null && targetParam == channel.pan)
+                if (vstMapping != null)
+                {
+                    final double span = vstMapping.max - vstMapping.min;
+                    if (span > 0.0)
+                        eventValue = (eventValue - vstMapping.min) / span;
+                    eventValue = Math.max (0.0, Math.min (1.0, eventValue));
+                }
+                else if (channel.pan != null && targetParam == channel.pan)
                 {
                     eventValue = Math.max (-1.0, Math.min (1.0, eventValue));
                 }
@@ -537,18 +579,27 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 final RealPoint pt = new RealPoint ();
                 pt.time = Double.valueOf (eventTime);
                 pt.value = Double.valueOf (eventValue);
+                pt.interpolation = Interpolation.LINEAR;
                 envelope.points.add (pt);
             }
 
             if (!envelope.points.isEmpty ())
             {
                 trackLane.lanes.add (envelope);
-                System.out.println ("[DEBUG-FLOW] Envelope aggiunta su '" + trackName + "' [PointeeId=" + pointeeId + "] con " + envelope.points.size () + " punti.");
+                System.out.println ("[DEBUG-FLOW] Envelope aggiunta su '" + trackName + "' [PointeeId=" + pointeeId + ", paramID=" + targetParam.parameterID + "] con " + envelope.points.size () + " punti.");
+            }
+            else
+            {
+                System.out.println ("[DEBUG-FLOW] Envelope su '" + trackName + "' [PointeeId=" + pointeeId + "] senza punti validi (Time >= 0).");
             }
         }
     }
-
-    private void parseTrackDevices (final Element trackElem, final Track track, final int trackIndex, final AbletonMediaFiles mediaFiles)
+    
+    private void parseTrackDevices (final Element trackElem,
+                                    final Track track,
+                                    final int trackIndex,
+                                    final AbletonMediaFiles mediaFiles,
+                                    final Map<String, VstParamMapping> vstParamMappings)
     {
         final NodeList pluginDevices = trackElem.getElementsByTagName ("PluginDevice");
         for (int i = 0; i < pluginDevices.getLength (); i++)
@@ -677,7 +728,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             if (!chunks.isEmpty ())
             {
                 final String statePath = "plugins/track_" + trackIndex + "_plugin_" + (i + 1) + ".vstpreset";
-                
+
                 try
                 {
                     final ByteArrayOutputStream baos = new ByteArrayOutputStream ();
@@ -699,6 +750,85 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                     System.out.println ("[DEBUG-WARN] Preset non conforme scartato per evitare crash di Reaper: " + e.getMessage ());
                 }
             }
+
+            // Estrazione parametri VST3 automatizzabili per questo PluginDevice
+            int mappedParamsCount = 0;
+            final NodeList floatParamNodes = pluginDevElem.getElementsByTagName ("PluginFloatParameter");
+            for (int p = 0; p < floatParamNodes.getLength (); p++)
+            {
+                final Element paramElem = (Element) floatParamNodes.item (p);
+
+                final Element paramIdElem = findDirectChildElement (paramElem, "ParameterId");
+                if (paramIdElem == null || !paramIdElem.hasAttribute ("Value"))
+                    continue;
+
+                final int vstParamId;
+                try
+                {
+                    vstParamId = Integer.parseInt (paramIdElem.getAttribute ("Value").trim ());
+                }
+                catch (final NumberFormatException _)
+                {
+                    continue;
+                }
+
+                final Element paramValueElem = findDirectChildElement (paramElem, "ParameterValue");
+                final Element autoTargetElem = paramValueElem != null ? findDirectChildElement (paramValueElem, "AutomationTarget") : null;
+                if (autoTargetElem == null || !autoTargetElem.hasAttribute ("Id"))
+                    continue;
+
+                final String pointeeId = autoTargetElem.getAttribute ("Id").trim ();
+                if (pointeeId.isEmpty ())
+                    continue;
+
+                double minVal = 0.0;
+                double maxVal = 1.0;
+                boolean hasRange = false;
+
+                final Element midiRangeElem = paramValueElem != null ? findDirectChildElement (paramValueElem, "MidiControllerRange") : null;
+                if (midiRangeElem != null)
+                {
+                    final Double rMin = parseOptionalDoubleChild (midiRangeElem, "Min");
+                    final Double rMax = parseOptionalDoubleChild (midiRangeElem, "Max");
+                    if (rMin != null && rMax != null && rMax.doubleValue () > rMin.doubleValue ())
+                    {
+                        minVal = rMin.doubleValue ();
+                        maxVal = rMax.doubleValue ();
+                        hasRange = true;
+                    }
+                }
+
+                if (!hasRange)
+                {
+                    final Element userRangeElem = findDirectChildElement (paramElem, "LastUserRange");
+                    if (userRangeElem != null)
+                    {
+                        final Double rMin = parseOptionalDoubleChild (userRangeElem, "First");
+                        final Double rMax = parseOptionalDoubleChild (userRangeElem, "Last");
+                        if (rMin != null && rMax != null && rMax.doubleValue () > rMin.doubleValue ())
+                        {
+                            minVal = rMin.doubleValue ();
+                            maxVal = rMax.doubleValue ();
+                            hasRange = true;
+                        }
+                    }
+                }
+
+                final RealParameter vstParam = new RealParameter ();
+                vstParam.parameterID = Integer.valueOf (vstParamId);
+                vstParam.unit = Unit.NORMALIZED;
+                vstParam.min = Double.valueOf (0.0);
+                vstParam.max = Double.valueOf (1.0);
+
+                vst3.automatedParameters.add (vstParam);
+                mappedParamsCount++;
+
+                if (vstParamMappings != null)
+                    vstParamMappings.put (pointeeId, new VstParamMapping (vstParam, minVal, maxVal));
+            }
+
+            if (mappedParamsCount > 0)
+                System.out.println ("[DEBUG-FLOW] Plugin '" + pluginName + "' registrati " + mappedParamsCount + " parametri VST3 automatizzabili.");
 
             track.channel.devices.add (vst3);
         }

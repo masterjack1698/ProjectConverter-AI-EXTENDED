@@ -1433,27 +1433,69 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
     {
         final Parameter parameter = envelope.target.parameter;
         final String id = parameter.parameterID == null ? "?" : parameter.parameterID.toString ();
-        if (!(parameter instanceof final RealParameter realParameter) ||
-            parameter.parameterID == null || mapping.device instanceof Vst2Plugin && parameter.parameterID.intValue () < 0 ||
-            realParameter.unit != Unit.NORMALIZED && realParameter.unit != Unit.LINEAR ||
-            envelope.unit != null && envelope.unit != Unit.NORMALIZED && envelope.unit != Unit.LINEAR ||
-            realParameter.unit == Unit.LINEAR && (realParameter.min == null || realParameter.max == null) ||
-            realParameter.min != null && realParameter.min.doubleValue () != 0 ||
-            realParameter.max != null && realParameter.max.doubleValue () != 1 ||
-            sourceIsBeats && hasTempoAutomation (project))
+
+        if (!(parameter instanceof final RealParameter realParameter))
         {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> parameter non è RealParameter: " + parameter.getClass ().getName ());
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (parameter.parameterID == null)
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " -> parameterID è null");
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (mapping.device instanceof Vst2Plugin && parameter.parameterID.intValue () < 0)
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> VST2 con parameterID < 0");
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (realParameter.unit != Unit.NORMALIZED && realParameter.unit != Unit.LINEAR)
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> realParameter.unit non supportata: " + realParameter.unit);
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (envelope.unit != null && envelope.unit != Unit.NORMALIZED && envelope.unit != Unit.LINEAR)
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> envelope.unit non supportata: " + envelope.unit);
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (realParameter.unit == Unit.LINEAR && (realParameter.min == null || realParameter.max == null))
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> LINEAR con min/max null: min=" + realParameter.min + " max=" + realParameter.max);
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (realParameter.min != null && realParameter.min.doubleValue () != 0 || realParameter.max != null && realParameter.max.doubleValue () != 1)
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> min/max fuori [0,1]: min=" + realParameter.min + " max=" + realParameter.max);
+            this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
+            return;
+        }
+        if (sourceIsBeats && hasTempoAutomation (project))
+        {
+            System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> sourceIsBeats=" + sourceIsBeats + " e hasTempoAutomation=true");
             this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
             return;
         }
 
         for (final Point point: envelope.points)
+        {
             if (!(point instanceof final RealPoint realPoint) || realPoint.time == null || realPoint.value == null ||
                 !Double.isFinite (realPoint.time.doubleValue ()) || !Double.isFinite (realPoint.value.doubleValue ()) ||
                 realPoint.value.doubleValue () < 0 || realPoint.value.doubleValue () > 1)
             {
+                final Double pTime = point instanceof final RealPoint rp ? rp.time : null;
+                final Double pVal = point instanceof final RealPoint rp ? rp.value : null;
+                System.out.println ("[DEBUG-ENV-ERR] Plugin=" + mapping.device.deviceName + " paramId=" + id + " -> punto non valido: type=" + point.getClass ().getSimpleName () + " time=" + pTime + " val=" + pVal);
                 this.notifier.logError ("IDS_NOTIFY_UNSUPPORTED_PLUGIN_AUTOMATION", mapping.device.deviceName, id);
                 return;
             }
+        }
 
         final Chunk chunk = new Chunk ();
         // REAPER resolves VST3 IDs on load; an invalid index avoids targeting parameter 0 if
@@ -1470,12 +1512,14 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         }
         final List<Node> nodes = mapping.fxChain.getChildNodes ();
         nodes.add (nodes.indexOf (mapping.pluginNode) + 1, chunk);
+        System.out.println ("[DEBUG-ENV-OK] Aggiunto PARMENV per '" + mapping.device.deviceName + "' identifier=" + identifier + " punti=" + envelope.points.size ());
     }
 
 
     private static boolean hasTempoAutomation (final Project project)
     {
-        return project.arrangement != null && (project.arrangement.tempoAutomation != null ||
+        return project.arrangement != null &&
+            (project.arrangement.tempoAutomation != null && !project.arrangement.tempoAutomation.points.isEmpty () ||
             project.transport != null && project.transport.tempo != null && hasTempoAutomation (project.arrangement.lanes, project.transport.tempo));
     }
 

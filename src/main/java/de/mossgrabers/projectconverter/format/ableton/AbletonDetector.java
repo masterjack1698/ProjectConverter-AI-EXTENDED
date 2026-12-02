@@ -67,6 +67,14 @@ import com.bitwig.dawproject.Transport;
 import com.bitwig.dawproject.timeline.Points;
 import com.bitwig.dawproject.timeline.Markers;
 
+import com.bitwig.dawproject.Parameter;
+import com.bitwig.dawproject.RealParameter;
+import com.bitwig.dawproject.timeline.AutomationTarget;
+import com.bitwig.dawproject.timeline.Point;
+import com.bitwig.dawproject.timeline.Points;
+import com.bitwig.dawproject.timeline.RealPoint;
+import com.bitwig.dawproject.timeline.TimeUnit;
+
 
 /**
  * Detector for Ableton Live projects (.als).
@@ -196,7 +204,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         final DawProjectContainer container = new DawProjectContainer (getNameWithoutExtension (sourceFile), new AbletonMediaFiles (sourceFile));
         final Project project = container.getProject ();
         final AbletonMediaFiles mediaFiles = (AbletonMediaFiles) container.getMediaFiles ();
-        
+
         project.application = new Application ();
         project.application.name = "Ableton Live";
         project.application.version = "1.0";
@@ -204,7 +212,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         project.transport = new Transport ();
         project.transport.tempo = new RealParameter ();
         project.transport.tempo.value = Double.valueOf (tempo);
-        
+
         project.transport.timeSignature = new TimeSignatureParameter ();
         project.transport.timeSignature.numerator = Integer.valueOf (4);
         project.transport.timeSignature.denominator = Integer.valueOf (4);
@@ -212,7 +220,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         project.arrangement = new Arrangement ();
         project.arrangement.lanes = new Lanes ();
         TimeUtils.setTimeUnit (project.arrangement.lanes, false);
-        
+
         project.arrangement.timeSignatureAutomation = new Points ();
         project.arrangement.tempoAutomation = new Points ();
         project.arrangement.markers = new Markers ();
@@ -281,14 +289,15 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             }
             track.name = trackName;
 
-            // Creazione Channel e Mixer
+            // Creazione Channel e Mixer + raccolta target ID per automazioni Volume/Pan
             track.channel = new Channel ();
             track.channel.name = trackName;
             track.channel.role = isGroup ? MixerRole.MASTER : MixerRole.REGULAR;
             track.channel.audioChannels = Integer.valueOf (2);
             track.channel.devices = new ArrayList<> ();
 
-            parseTrackMixer (trackElem, track.channel, trackName);
+            final Map<String, RealParameter> targetIdToParam = new HashMap<> ();
+            parseTrackMixer (trackElem, track.channel, trackName, targetIdToParam);
 
             // Creazione della Lane di Arrangiamento
             final Lanes trackLane = new Lanes ();
@@ -311,6 +320,9 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             {
                 parseAudioClips (trackElem, trackClips, trackName, tempo, sourceFile, mediaFiles, container);
             }
+
+            // Parsing Automazioni Volume / Pan di traccia
+            parseTrackEnvelopes (trackElem, trackLane, track.channel, targetIdToParam, trackName);
 
             // Mappatura Id e ParentGroupId
             idToTrackMap.put (trackId, track);
@@ -350,6 +362,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 project.arrangement.lanes.lanes.add (trackLane);
             }
         }
+
         // 3. Recupero plugin / VST3 dalla MainTrack (Master)
         final NodeList mainTrackNodes = root.getElementsByTagName ("MainTrack");
         if (mainTrackNodes.getLength () > 0)
@@ -365,7 +378,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             masterTrack.channel.audioChannels = Integer.valueOf (2);
             masterTrack.channel.devices = new ArrayList<> ();
 
-            parseTrackMixer (mainTrackElem, masterTrack.channel, "Master");
+            parseTrackMixer (mainTrackElem, masterTrack.channel, "Master", null);
             parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles);
 
             if (!masterTrack.channel.devices.isEmpty ())
@@ -374,6 +387,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 System.out.println ("[DEBUG-FLOW] Master track aggiunta con " + masterTrack.channel.devices.size () + " plugin VST3.");
             }
         }
+
         return container;
     }
 
@@ -387,7 +401,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         return "";
     }
 
-    private void parseTrackMixer (final Element trackElem, final Channel channel, final String trackName)
+    private void parseTrackMixer (final Element trackElem, final Channel channel, final String trackName, final Map<String, RealParameter> targetIdToParam)
     {
         final NodeList mixerList = trackElem.getElementsByTagName ("Mixer");
         if (mixerList.getLength () == 0)
@@ -408,6 +422,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         channel.volume = new RealParameter ();
         channel.volume.unit = Unit.LINEAR;
         channel.volume.value = Double.valueOf (volumeVal);
+        if (volumeList.getLength () > 0)
+            registerAutomationTargetId ((Element) volumeList.item (0), channel.volume, targetIdToParam);
 
         // 2. Panorama
         double panVal = 0.0;
@@ -424,6 +440,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         channel.pan = new RealParameter ();
         channel.pan.unit = Unit.NORMALIZED;
         channel.pan.value = Double.valueOf (normalizedPan);
+        if (panList.getLength () > 0)
+            registerAutomationTargetId ((Element) panList.item (0), channel.pan, targetIdToParam);
 
         // 3. Mute
         boolean isMuted = false;
@@ -453,6 +471,81 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         channel.solo = Boolean.valueOf (isSolo);
 
         System.out.println ("[DEBUG-FLOW] Mixer per '" + trackName + "': Vol=" + volumeVal + " Pan=" + panVal + " Mute=" + isMuted + " Solo=" + isSolo);
+    }
+
+    private static void registerAutomationTargetId (final Element paramElem, final RealParameter parameter, final Map<String, RealParameter> targetIdToParam)
+    {
+        if (paramElem == null || parameter == null || targetIdToParam == null)
+            return;
+
+        final NodeList targetNodes = paramElem.getElementsByTagName ("AutomationTarget");
+        if (targetNodes.getLength () > 0)
+        {
+            final Element targetElem = (Element) targetNodes.item (0);
+            if (targetElem.hasAttribute ("Id"))
+            {
+                final String id = targetElem.getAttribute ("Id").trim ();
+                if (!id.isEmpty ())
+                    targetIdToParam.put (id, parameter);
+            }
+        }
+    }
+
+    private void parseTrackEnvelopes (final Element trackElem, final Lanes trackLane, final Channel channel, final Map<String, RealParameter> targetIdToParam, final String trackName)
+    {
+        if (targetIdToParam == null || targetIdToParam.isEmpty ())
+            return;
+
+        final NodeList envelopesList = trackElem.getElementsByTagName ("AutomationEnvelope");
+        for (int i = 0; i < envelopesList.getLength (); i++)
+        {
+            final Element envElem = (Element) envelopesList.item (i);
+
+            final Element targetElem = findDirectChildElement (envElem, "EnvelopeTarget");
+            final Element pointeeElem = targetElem != null ? findDirectChildElement (targetElem, "PointeeId") : null;
+            if (pointeeElem == null || !pointeeElem.hasAttribute ("Value"))
+                continue;
+
+            final String pointeeId = pointeeElem.getAttribute ("Value").trim ();
+            final RealParameter targetParam = targetIdToParam.get (pointeeId);
+            if (targetParam == null)
+                continue;
+
+            final Points envelope = new Points ();
+            envelope.timeUnit = TimeUnit.BEATS;
+            if (envelope.target == null)
+                envelope.target = new AutomationTarget ();
+            envelope.target.parameter = targetParam;
+
+            final NodeList floatEvents = envElem.getElementsByTagName ("FloatEvent");
+            for (int e = 0; e < floatEvents.getLength (); e++)
+            {
+                final Element fe = (Element) floatEvents.item (e);
+                if (!fe.hasAttribute ("Time") || !fe.hasAttribute ("Value"))
+                    continue;
+
+                final double eventTime = Double.parseDouble (fe.getAttribute ("Time"));
+                if (eventTime < 0.0)
+                    continue;
+
+                double eventValue = Double.parseDouble (fe.getAttribute ("Value"));
+                if (channel.pan != null && targetParam == channel.pan)
+                {
+                    eventValue = Math.max (-1.0, Math.min (1.0, eventValue));
+                }
+
+                final RealPoint pt = new RealPoint ();
+                pt.time = Double.valueOf (eventTime);
+                pt.value = Double.valueOf (eventValue);
+                envelope.points.add (pt);
+            }
+
+            if (!envelope.points.isEmpty ())
+            {
+                trackLane.lanes.add (envelope);
+                System.out.println ("[DEBUG-FLOW] Envelope aggiunta su '" + trackName + "' [PointeeId=" + pointeeId + "] con " + envelope.points.size () + " punti.");
+            }
+        }
     }
 
     private void parseTrackDevices (final Element trackElem, final Track track, final int trackIndex, final AbletonMediaFiles mediaFiles)

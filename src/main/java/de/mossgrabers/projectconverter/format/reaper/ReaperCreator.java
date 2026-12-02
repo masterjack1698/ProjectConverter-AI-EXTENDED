@@ -1150,6 +1150,9 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
 
         for (final Timeline timeline: project.arrangement.lanes.lanes)
             this.convertTimeline (rootChunk, project, masterTrack, parameters, arrangementIsBeats, timeline);
+       
+        if (project.arrangement.tempoAutomation != null && parameters.tempoEnvelope == null)
+            parameters.tempoEnvelope = project.arrangement.tempoAutomation;
 
         createTempoSignatureEnvelope (arrangementIsBeats, rootChunk, parameters);
     }
@@ -1313,20 +1316,114 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
      */
     private static void createTempoSignatureEnvelope (final boolean sourceIsBeats, final Chunk rootChunk, final Parameters parameters)
     {
-        // Combine tempo and signature automation envelopes
-        final Map<Double, List<Point>> combined = new TreeMap<> ();
+        if (parameters.tempoEnvelope == null && parameters.signatureEnvelope == null)
+            return;
+
+        final boolean tempoIsBeats = parameters.tempoEnvelope != null && TimeUtils.updateIsBeats (parameters.tempoEnvelope, sourceIsBeats);
+
+        final Map<Double, Double> beatToSecondsMap = new HashMap<> ();
+        final Map<Double, RealPoint> tempoPointByPosition = new HashMap<> ();
+        final List<RealPoint> beatTempoPoints = new ArrayList<> ();
+
         if (parameters.tempoEnvelope != null)
         {
-            final boolean isBeats = TimeUtils.updateIsBeats (parameters.tempoEnvelope, sourceIsBeats);
-            for (final Point point: parameters.tempoEnvelope.points)
-                combined.put (handleTime (point.time, isBeats, parameters), new ArrayList<> (Collections.singleton (point)));
+            for (final Point point : parameters.tempoEnvelope.points)
+            {
+                if (point instanceof final RealPoint realPoint && realPoint.time != null && Double.isFinite (realPoint.time.doubleValue ()))
+                {
+                    if (tempoIsBeats)
+                    {
+                        beatTempoPoints.add (realPoint);
+                    }
+                    else
+                    {
+                        final double pos = handleTime (realPoint.time.doubleValue (), false, parameters.destinationIsBeats, parameters.tempo);
+                        tempoPointByPosition.put (Double.valueOf (pos), realPoint);
+                    }
+                }
+            }
         }
+
+        if (tempoIsBeats && !beatTempoPoints.isEmpty ())
+        {
+            beatTempoPoints.sort ((a, b) -> Double.compare (a.time.doubleValue (), b.time.doubleValue ()));
+
+            double currentBeat = 0.0;
+            double currentSeconds = 0.0;
+            double activeBpm = parameters.tempo != null && Double.isFinite (parameters.tempo.doubleValue ()) && parameters.tempo.doubleValue () > 0.0
+                    ? parameters.tempo.doubleValue ()
+                    : 120.0;
+            Interpolation prevInterpolation = Interpolation.LINEAR;
+
+            for (final RealPoint rp : beatTempoPoints)
+            {
+                final double targetBeat = Math.max (0.0, rp.time.doubleValue ());
+                final double deltaBeats = Math.max (0.0, targetBeat - currentBeat);
+                final double targetBpm = (rp.value != null && Double.isFinite (rp.value.doubleValue ()) && rp.value.doubleValue () > 0.0)
+                        ? rp.value.doubleValue ()
+                        : activeBpm;
+
+                if (deltaBeats > 0.0)
+                {
+                    if (prevInterpolation == Interpolation.LINEAR && Math.abs (targetBpm - activeBpm) > 1e-9)
+                    {
+                        final double avgBpm = 0.5 * (activeBpm + targetBpm);
+                        currentSeconds += TempoConverter.beatsToSeconds (deltaBeats, avgBpm);
+                    }
+                    else
+                    {
+                        currentSeconds += TempoConverter.beatsToSeconds (deltaBeats, activeBpm);
+                    }
+                }
+
+                currentBeat = targetBeat;
+
+                final Double secKey = Double.valueOf (currentSeconds);
+                beatToSecondsMap.put (Double.valueOf (targetBeat), secKey);
+
+                final Double finalPos = parameters.destinationIsBeats
+                        ? Double.valueOf (TempoConverter.secondsToBeats (currentSeconds, parameters.tempo.doubleValue ()))
+                        : secKey;
+                tempoPointByPosition.put (finalPos, rp);
+
+                activeBpm = targetBpm;
+                prevInterpolation = rp.interpolation != null ? rp.interpolation : Interpolation.LINEAR;
+            }
+        }
+
+        final Map<Double, List<Point>> combined = new TreeMap<> ();
+
+        for (final Map.Entry<Double, RealPoint> entry : tempoPointByPosition.entrySet ())
+        {
+            combined.put (entry.getKey (), new ArrayList<> (Collections.singletonList (entry.getValue ())));
+        }
+
         if (parameters.signatureEnvelope != null)
         {
-            final boolean isBeats = TimeUtils.updateIsBeats (parameters.signatureEnvelope, sourceIsBeats);
-            for (final Point point: parameters.signatureEnvelope.points)
-                combined.computeIfAbsent (handleTime (point.time, isBeats, parameters), _ -> new ArrayList<> (Collections.singleton (new RealPoint ()))).add (point);
+            final boolean sigIsBeats = TimeUtils.updateIsBeats (parameters.signatureEnvelope, sourceIsBeats);
+            for (final Point point : parameters.signatureEnvelope.points)
+            {
+                if (point.time == null || !Double.isFinite (point.time.doubleValue ()))
+                    continue;
+
+                final Double sigTimeKey;
+                final double sigBeat = Math.max (0.0, point.time.doubleValue ());
+                if (tempoIsBeats && sigIsBeats && beatToSecondsMap.containsKey (Double.valueOf (sigBeat)))
+                {
+                    final double mappedSec = beatToSecondsMap.get (Double.valueOf (sigBeat)).doubleValue ();
+                    sigTimeKey = parameters.destinationIsBeats
+                            ? Double.valueOf (TempoConverter.secondsToBeats (mappedSec, parameters.tempo.doubleValue ()))
+                            : Double.valueOf (mappedSec);
+                }
+                else
+                {
+                    sigTimeKey = Double.valueOf (handleTime (point.time.doubleValue (), sigIsBeats, parameters.destinationIsBeats, parameters.tempo));
+                }
+
+                combined.computeIfAbsent (sigTimeKey, _ -> new ArrayList<> (Collections.singletonList (new RealPoint ()))).add (point);
+            }
         }
+
         if (combined.isEmpty ())
             return;
 
@@ -1336,25 +1433,29 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         int numeratorValue = parameters.numerator;
         int denominatorValue = parameters.denominator;
 
-        for (final Entry<Double, List<Point>> e: combined.entrySet ())
+        for (final Entry<Double, List<Point>> e : combined.entrySet ())
         {
-            final Double time = e.getKey ();
-            final Double position = handleTime (time, sourceIsBeats, parameters);
+            final Double position = e.getKey ();
             final List<Point> points = e.getValue ();
             final RealPoint tempoPoint = (RealPoint) points.get (0);
-            if (tempoPoint.value != null)
+
+            if (tempoPoint.value != null && Double.isFinite (tempoPoint.value.doubleValue ()) && tempoPoint.value.doubleValue () > 0.0)
                 tempoValue = tempoPoint.value;
+
             if (points.size () == 2)
             {
                 final TimeSignaturePoint signature = (TimeSignaturePoint) points.get (1);
-                numeratorValue = signature.numerator.intValue ();
-                denominatorValue = signature.denominator.intValue ();
+                if (signature.numerator != null)
+                    numeratorValue = signature.numerator.intValue ();
+                if (signature.denominator != null)
+                    denominatorValue = signature.denominator.intValue ();
             }
+
             final String signatureValue = Integer.toString ((denominatorValue << 16) + numeratorValue);
-            addNode (tempoChunk, ReaperTags.ENVELOPE_POINT, position.toString (), tempoValue.toString (), "0", signatureValue);
+            final String shapeFlag = tempoPoint.interpolation == Interpolation.HOLD ? "1" : "0";
+            addNode (tempoChunk, ReaperTags.ENVELOPE_POINT, position.toString (), tempoValue.toString (), shapeFlag, signatureValue);
         }
     }
-
 
     private void handleEnvelopeParameter (final Project project, final Track masterTrack, final Track track, final Chunk trackChunk, final Points envelope, final boolean sourceIsBeats, final Parameters parameters)
     {

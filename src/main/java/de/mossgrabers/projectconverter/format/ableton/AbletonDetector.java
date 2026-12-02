@@ -375,12 +375,11 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             }
         }
 
-        // 3. Recupero plugin / VST3 dalla MainTrack (Master)
+        // 3. Recupero plugin / VST3 e automazioni di tempo dalla MainTrack (Master)
         final NodeList mainTrackNodes = root.getElementsByTagName ("MainTrack");
-        if (mainTrackNodes.getLength () > 0)
+        final Element mainTrackElem = mainTrackNodes.getLength () > 0 ? (Element) mainTrackNodes.item (0) : null;
+        if (mainTrackElem != null)
         {
-            final Element mainTrackElem = (Element) mainTrackNodes.item (0);
-
             final Track masterTrack = new Track ();
             masterTrack.name = "Master";
             masterTrack.contentType = new ContentType[] { ContentType.AUDIO };
@@ -399,6 +398,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 System.out.println ("[DEBUG-FLOW] Master track aggiunta con " + masterTrack.channel.devices.size () + " plugin VST3.");
             }
         }
+
+        parseTempoAutomation (root, mainTrackElem, project);
 
         return container;
     }
@@ -1243,6 +1244,92 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             clip.content = audioContent;
             trackClips.clips.add (clip);
             System.out.println ("[DEBUG-FLOW] Clip Audio aggiunta a traccia " + trackName + ": time=" + currentStart + " durBeats=" + clipDurationBeats + " playStartSec=" + playStartSeconds);
+        }
+    }
+
+    private String findTempoAutomationTargetId (final Element root)
+    {
+        final NodeList tempoNodes = root.getElementsByTagName ("Tempo");
+        for (int i = 0; i < tempoNodes.getLength (); i++)
+        {
+            final Element tempoElem = (Element) tempoNodes.item (i);
+            final NodeList targetNodes = tempoElem.getElementsByTagName ("AutomationTarget");
+            if (targetNodes.getLength () > 0)
+            {
+                final Element targetElem = (Element) targetNodes.item (0);
+                if (targetElem.hasAttribute ("Id"))
+                {
+                    final String id = targetElem.getAttribute ("Id").trim ();
+                    if (!id.isEmpty ())
+                        return id;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void parseTempoAutomation (final Element root, final Element mainTrackElem, final Project project)
+    {
+        if (project.transport == null || project.transport.tempo == null)
+            return;
+
+        final String tempoPointeeId = findTempoAutomationTargetId (root);
+        if (tempoPointeeId == null)
+        {
+            System.out.println ("[DEBUG-FLOW] Nessun AutomationTarget Id trovato per Tempo.");
+            return;
+        }
+
+        final Element searchScope = mainTrackElem != null ? mainTrackElem : root;
+        final NodeList envelopesList = searchScope.getElementsByTagName ("AutomationEnvelope");
+
+        for (int i = 0; i < envelopesList.getLength (); i++)
+        {
+            final Element envElem = (Element) envelopesList.item (i);
+            final Element targetElem = findDirectChildElement (envElem, "EnvelopeTarget");
+            final Element pointeeElem = targetElem != null ? findDirectChildElement (targetElem, "PointeeId") : null;
+            if (pointeeElem == null || !pointeeElem.hasAttribute ("Value"))
+                continue;
+
+            final String pointeeId = pointeeElem.getAttribute ("Value").trim ();
+            if (!tempoPointeeId.equals (pointeeId))
+                continue;
+
+            final Points tempoEnvelope = new Points ();
+            tempoEnvelope.unit = Unit.BPM;
+            tempoEnvelope.timeUnit = TimeUnit.BEATS;
+            tempoEnvelope.target = new AutomationTarget ();
+            tempoEnvelope.target.parameter = project.transport.tempo;
+
+            final NodeList floatEvents = envElem.getElementsByTagName ("FloatEvent");
+            for (int e = 0; e < floatEvents.getLength (); e++)
+            {
+                final Element fe = (Element) floatEvents.item (e);
+                if (!fe.hasAttribute ("Time") || !fe.hasAttribute ("Value"))
+                    continue;
+
+                final double eventTime = Double.parseDouble (fe.getAttribute ("Time"));
+                if (eventTime < 0.0)
+                    continue;
+
+                final double bpmValue = Double.parseDouble (fe.getAttribute ("Value"));
+                if (!Double.isFinite (bpmValue) || bpmValue < 20.0 || bpmValue > 999.0)
+                    continue;
+
+                final RealPoint pt = new RealPoint ();
+                pt.time = Double.valueOf (eventTime);
+                pt.value = Double.valueOf (bpmValue);
+                pt.interpolation = Interpolation.LINEAR;
+                tempoEnvelope.points.add (pt);
+            }
+
+            if (!tempoEnvelope.points.isEmpty ())
+            {
+                if (project.arrangement != null)
+                    project.arrangement.tempoAutomation = tempoEnvelope;
+                System.out.println ("[DEBUG-FLOW] Tempo automation aggiunta [PointeeId=" + pointeeId + "] con " + tempoEnvelope.points.size () + " punti.");
+            }
+            return;
         }
     }
 }

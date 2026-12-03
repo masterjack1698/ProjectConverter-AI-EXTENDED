@@ -447,6 +447,13 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
 
         parseTempoAutomation (root, mainTrackElem, project);
+        if (project.arrangement != null && project.arrangement.tempoAutomation != null && !project.arrangement.tempoAutomation.points.isEmpty ())
+        {
+            final double baseTempo = (project.transport != null && project.transport.tempo != null && project.transport.tempo.value != null)
+                    ? project.transport.tempo.value.doubleValue ()
+                    : tempo;
+            convertVst3EnvelopesToSeconds (project.arrangement.lanes, baseTempo, project.arrangement.tempoAutomation);
+        }
         
         System.out.println ("[DEBUG-CHECK] Lanes arrangiamento: " + (project.arrangement != null && project.arrangement.lanes != null ? project.arrangement.lanes.lanes.size () : -1));
         return container;
@@ -1587,6 +1594,134 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             System.out.println ("[DEBUG-FLOW] Clip Audio aggiunta a traccia " + trackName + ": time=" + currentStart + " durBeats=" + clipDurationBeats + " playStartSec=" + playStartSeconds);
         }
     }
+
+    private double beatToSecondsWithTempoEnvelope (final double targetBeat,
+                                                   final double baseTempo,
+                                                   final Points tempoEnvelope)
+    {
+        final double safeBeat = Math.max (0.0, targetBeat);
+        final double safeBaseTempo = (Double.isFinite (baseTempo) && baseTempo > 0.0) ? baseTempo : 120.0;
+
+        if (tempoEnvelope == null || tempoEnvelope.points == null || tempoEnvelope.points.isEmpty ())
+            return safeBeat * 60.0 / safeBaseTempo;
+
+        final List<RealPoint> tempoPoints = new ArrayList<> ();
+        for (final Object obj : tempoEnvelope.points)
+        {
+            if (obj instanceof final RealPoint rp && rp.time != null && rp.value != null
+                    && Double.isFinite (rp.time.doubleValue ()) && Double.isFinite (rp.value.doubleValue ())
+                    && rp.value.doubleValue () > 0.0)
+            {
+                tempoPoints.add (rp);
+            }
+        }
+
+        if (tempoPoints.isEmpty ())
+            return safeBeat * 60.0 / safeBaseTempo;
+
+        tempoPoints.sort ((a, b) -> Double.compare (a.time.doubleValue (), b.time.doubleValue ()));
+
+        double curBeat = 0.0;
+        double curSec = 0.0;
+        double curBpm = safeBaseTempo;
+        Interpolation prevInterp = Interpolation.LINEAR;
+
+        for (final RealPoint tp : tempoPoints)
+        {
+            final double ptBeat = Math.max (0.0, tp.time.doubleValue ());
+            final double ptBpm = tp.value.doubleValue ();
+
+            if (safeBeat <= ptBeat)
+            {
+                final double delta = Math.max (0.0, safeBeat - curBeat);
+                if (delta <= 0.0)
+                    return curSec;
+
+                final double segSpan = ptBeat - curBeat;
+                if (prevInterp == Interpolation.LINEAR && segSpan > 1e-9 && Math.abs (ptBpm - curBpm) > 1e-9)
+                {
+                    final double ratio = delta / segSpan;
+                    final double bpmAtTarget = curBpm + ratio * (ptBpm - curBpm);
+                    final double avgBpm = 0.5 * (curBpm + bpmAtTarget);
+                    return curSec + (delta * 60.0) / avgBpm;
+                }
+                return curSec + (delta * 60.0) / curBpm;
+            }
+
+            final double delta = ptBeat - curBeat;
+            if (delta > 0.0)
+            {
+                if (prevInterp == Interpolation.LINEAR && Math.abs (ptBpm - curBpm) > 1e-9)
+                {
+                    final double avgBpm = 0.5 * (curBpm + ptBpm);
+                    curSec += (delta * 60.0) / avgBpm;
+                }
+                else
+                {
+                    curSec += (delta * 60.0) / curBpm;
+                }
+            }
+
+            curBeat = ptBeat;
+            curBpm = ptBpm;
+            prevInterp = tp.interpolation != null ? tp.interpolation : Interpolation.LINEAR;
+        }
+
+        final double remainingBeats = Math.max (0.0, safeBeat - curBeat);
+        return curSec + (remainingBeats * 60.0) / curBpm;
+    }
+
+    private void convertVst3EnvelopesToSeconds (final Lanes lanes,
+                                               final double baseTempo,
+                                               final Points tempoEnvelope)
+    {
+        if (lanes == null || lanes.lanes == null || tempoEnvelope == null || tempoEnvelope.points.isEmpty ())
+            return;
+
+        for (final Object timelineObj : lanes.lanes)
+        {
+            if (timelineObj instanceof final Lanes nestedLanes)
+            {
+                convertVst3EnvelopesToSeconds (nestedLanes, baseTempo, tempoEnvelope);
+            }
+            else if (timelineObj instanceof final Points env && env.target != null && env.target.parameter != null)
+            {
+                if (env.timeUnit != TimeUnit.BEATS || env.points == null || env.points.isEmpty ())
+                    continue;
+
+                boolean isVst3Param = false;
+                if (lanes.track != null && lanes.track.channel != null && lanes.track.channel.devices != null)
+                {
+                    for (final Object devObj : lanes.track.channel.devices)
+                    {
+                        if (devObj instanceof final Vst3Plugin vst3 && vst3.automatedParameters != null
+                                && vst3.automatedParameters.contains (env.target.parameter))
+                        {
+                            isVst3Param = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!isVst3Param)
+                    continue;
+
+                for (final Object ptObj : env.points)
+                {
+                    if (ptObj instanceof final RealPoint rp && rp.time != null && Double.isFinite (rp.time.doubleValue ()))
+                    {
+                        final double sec = beatToSecondsWithTempoEnvelope (rp.time.doubleValue (), baseTempo, tempoEnvelope);
+                        rp.time = Double.valueOf (sec);
+                    }
+                }
+
+                env.timeUnit = TimeUnit.SECONDS;
+                System.out.println ("[DEBUG-FLOW] Envelope VST3 convertita in SECONDS con " + env.points.size () + " punti.");
+            }
+        }
+    }
+
+
 
     private String findTempoAutomationTargetId (final Element root)
     {

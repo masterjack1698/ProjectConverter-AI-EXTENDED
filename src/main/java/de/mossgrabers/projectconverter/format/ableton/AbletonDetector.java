@@ -1609,6 +1609,57 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         return null;
     }
 
+    private static boolean isBeatOnGrid (final double beat, final double gridStep)
+    {
+        if (!Double.isFinite (beat) || gridStep <= 0.0)
+            return false;
+        final double steps = beat / gridStep;
+        final double nearestStep = Math.rint (steps);
+        return Math.abs (steps - nearestStep) <= 1e-4;
+    }
+
+    private double findNextOnGridBeat (final List<RealPoint> sortedPoints,
+                                       final int fromIndex,
+                                       final double fallbackBeat,
+                                       final double gridStep)
+    {
+        for (int idx = fromIndex + 1; idx < sortedPoints.size (); idx++)
+        {
+            final double candidate = sortedPoints.get (idx).time.doubleValue ();
+            if (isBeatOnGrid (candidate, gridStep))
+                return candidate;
+        }
+        return fallbackBeat;
+    }
+
+    private double computeSecondsAtBeat (final double targetBeat,
+                                         final double startBeat,
+                                         final double startSeconds,
+                                         final double startBpm,
+                                         final double endBeat,
+                                         final double endBpm)
+    {
+        final double clampedBeat = Math.max (startBeat, Math.min (endBeat, targetBeat));
+        final double deltaBeats = clampedBeat - startBeat;
+        if (deltaBeats <= 0.0)
+            return startSeconds;
+
+        final double spanBeats = endBeat - startBeat;
+        final double effectiveBpm;
+        if (spanBeats > 1e-9 && Math.abs (endBpm - startBpm) > 1e-9)
+        {
+            final double ratio = deltaBeats / spanBeats;
+            final double bpmAtTarget = startBpm + ratio * (endBpm - startBpm);
+            effectiveBpm = 0.5 * (startBpm + bpmAtTarget);
+        }
+        else
+        {
+            effectiveBpm = startBpm;
+        }
+
+        return startSeconds + (deltaBeats * 60.0) / effectiveBpm;
+    }
+
     private void parseTempoAutomation (final Element root, final Element mainTrackElem, final Project project)
     {
         if (project.transport == null || project.transport.tempo == null)
@@ -1636,12 +1687,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             if (!tempoPointeeId.equals (pointeeId))
                 continue;
 
-            final Points tempoEnvelope = new Points ();
-            tempoEnvelope.unit = Unit.BPM;
-            tempoEnvelope.timeUnit = TimeUnit.BEATS;
-            tempoEnvelope.target = new AutomationTarget ();
-            tempoEnvelope.target.parameter = project.transport.tempo;
-
+            final List<RealPoint> parsedPoints = new ArrayList<> ();
             final NodeList floatEvents = envElem.getElementsByTagName ("FloatEvent");
             for (int e = 0; e < floatEvents.getLength (); e++)
             {
@@ -1650,7 +1696,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                     continue;
 
                 final double eventTime = Double.parseDouble (fe.getAttribute ("Time"));
-                if (eventTime < 0.0)
+                if (!Double.isFinite (eventTime) || eventTime < 0.0)
                     continue;
 
                 final double bpmValue = Double.parseDouble (fe.getAttribute ("Value"));
@@ -1661,15 +1707,92 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 pt.time = Double.valueOf (eventTime);
                 pt.value = Double.valueOf (bpmValue);
                 pt.interpolation = Interpolation.LINEAR;
-                tempoEnvelope.points.add (pt);
+                parsedPoints.add (pt);
             }
 
-            if (!tempoEnvelope.points.isEmpty ())
+            if (parsedPoints.isEmpty ())
+                return;
+
+            parsedPoints.sort ((a, b) -> Double.compare (a.time.doubleValue (), b.time.doubleValue ()));
+
+            final double baseTempo = (project.transport.tempo.value != null && project.transport.tempo.value.doubleValue () > 0.0)
+                    ? project.transport.tempo.value.doubleValue ()
+                    : parsedPoints.get (0).value.doubleValue ();
+
+            final double gridStep = 1.0;
+
+            final List<RealPoint> alignedPoints = new ArrayList<> ();
+            double prevBeat = 0.0;
+            double prevSeconds = 0.0;
+            double prevBpm = baseTempo;
+
+            if (parsedPoints.get (0).time.doubleValue () > 0.0)
             {
-                if (project.arrangement != null)
-                    project.arrangement.tempoAutomation = tempoEnvelope;
-                System.out.println ("[DEBUG-FLOW] Tempo automation aggiunta [PointeeId=" + pointeeId + "] con " + tempoEnvelope.points.size () + " punti.");
+                final RealPoint startPt = new RealPoint ();
+                startPt.time = Double.valueOf (0.0);
+                startPt.value = Double.valueOf (baseTempo);
+                startPt.interpolation = Interpolation.LINEAR;
+                alignedPoints.add (startPt);
             }
+
+            for (int pIdx = 0; pIdx < parsedPoints.size (); pIdx++)
+            {
+                final RealPoint pt = parsedPoints.get (pIdx);
+                final double t = pt.time.doubleValue ();
+                final double bpm = pt.value.doubleValue ();
+
+                final double effectiveTime;
+                if (isBeatOnGrid (t, gridStep))
+                {
+                    effectiveTime = t;
+                }
+                else
+                {
+                    // Conserva il beat originale per non alterare i millisecondi e i segmenti adiacenti
+                    findNextOnGridBeat (parsedPoints, pIdx, t, gridStep);
+                    effectiveTime = t;
+                }
+
+                final double finalSeconds = (effectiveTime > prevBeat)
+                        ? computeSecondsAtBeat (effectiveTime, prevBeat, prevSeconds, prevBpm, effectiveTime, bpm)
+                        : prevSeconds;
+
+                final RealPoint outPt = new RealPoint ();
+                outPt.time = Double.valueOf (effectiveTime);
+                outPt.value = pt.value;
+                outPt.interpolation = Interpolation.LINEAR;
+
+                if (!alignedPoints.isEmpty ())
+                {
+                    final RealPoint prevOut = alignedPoints.get (alignedPoints.size () - 1);
+                    if (Math.abs (prevOut.time.doubleValue () - outPt.time.doubleValue ()) < 1e-9)
+                    {
+                        prevOut.value = outPt.value;
+                        prevOut.interpolation = Interpolation.LINEAR;
+                        prevBeat = effectiveTime;
+                        prevSeconds = finalSeconds;
+                        prevBpm = bpm;
+                        continue;
+                    }
+                }
+
+                alignedPoints.add (outPt);
+                prevBeat = effectiveTime;
+                prevSeconds = finalSeconds;
+                prevBpm = bpm;
+            }
+
+            final Points tempoEnvelope = new Points ();
+            tempoEnvelope.unit = Unit.BPM;
+            tempoEnvelope.timeUnit = TimeUnit.BEATS;
+            tempoEnvelope.target = new AutomationTarget ();
+            tempoEnvelope.target.parameter = project.transport.tempo;
+            tempoEnvelope.points.addAll (alignedPoints);
+
+            if (project.arrangement != null)
+                project.arrangement.tempoAutomation = tempoEnvelope;
+
+            System.out.println ("[DEBUG-FLOW] Tempo automation aggiunta [PointeeId=" + pointeeId + "] con " + tempoEnvelope.points.size () + " punti.");
             return;
         }
     }

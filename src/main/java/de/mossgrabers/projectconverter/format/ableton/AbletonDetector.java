@@ -71,7 +71,7 @@ import com.bitwig.dawproject.timeline.AutomationTarget;
 import com.bitwig.dawproject.timeline.RealPoint;
 import com.bitwig.dawproject.Send; 
 import com.bitwig.dawproject.SendType;
-
+import com.bitwig.dawproject.Referenceable;
 
 /**
  * Detector for Ableton Live projects (.als).
@@ -133,6 +133,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         System.out.println ("[DEBUG-FLOW] Inizio lettura nativa file .als: " + sourceFile.getAbsolutePath ());
 
         final Document doc;
+        Referenceable.setAutoID (true);
         try (final InputStream fileIn = new BufferedInputStream (new FileInputStream (sourceFile)))
         {
             fileIn.mark (4);
@@ -164,7 +165,16 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
 
         System.out.println ("[DEBUG-FLOW] XML Ableton caricato ed elaborato con successo.");
-        return parseAbletonXml (doc, sourceFile);
+        try
+        {
+            return parseAbletonXml (doc, sourceFile);
+        }
+        catch (final Throwable t)
+        {
+            System.err.println ("[DEBUG-STACKTRACE] Errore durante parseAbletonXml per: " + sourceFile.getAbsolutePath ());
+            t.printStackTrace ();
+            throw t;
+        }
     }
 
     private String getNameWithoutExtension (final File file)
@@ -219,27 +229,6 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         if (!Double.isFinite (gain))
             return 0.0;
         return Math.max (0.0, Math.min (MAX_SEND_GAIN_LINEAR, gain));
-    }
-
-    private List<String> collectReturnTrackNames (final Element root)
-    {
-        final List<String> names = new ArrayList<> ();
-        final NodeList returnTrackNodes = root.getElementsByTagName ("ReturnTrack");
-        for (int i = 0; i < returnTrackNodes.getLength (); i++)
-        {
-            final Element retElem = (Element) returnTrackNodes.item (i);
-            String retName = "Return " + (i + 1);
-
-            final Element nameElem = findDirectChildElement (retElem, "Name");
-            if (nameElem != null)
-            {
-                final Element effName = findDirectChildElement (nameElem, "EffectiveName");
-                if (effName != null && effName.hasAttribute ("Value") && !effName.getAttribute ("Value").isBlank ())
-                    retName = effName.getAttribute ("Value").trim ();
-            }
-            names.add (retName);
-        }
-        return names;
     }
 
     private DawProjectContainer parseAbletonXml (final Document doc, final File sourceFile) throws IOException
@@ -458,7 +447,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
 
         parseTempoAutomation (root, mainTrackElem, project);
-
+        
+        System.out.println ("[DEBUG-CHECK] Lanes arrangiamento: " + (project.arrangement != null && project.arrangement.lanes != null ? project.arrangement.lanes.lanes.size () : -1));
         return container;
     }
 
@@ -909,14 +899,17 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                     continue;
 
                 final double eventTime = Double.parseDouble (fe.getAttribute ("Time"));
-                if (eventTime < 0.0)
+                if (!Double.isFinite (eventTime) || eventTime < 0.0)
                     continue;
 
                 double eventValue = Double.parseDouble (fe.getAttribute ("Value"));
+                if (!Double.isFinite (eventValue))
+                    continue;
+
                 if (vstMapping != null)
                 {
                     final double span = vstMapping.max - vstMapping.min;
-                    if (span > 0.0)
+                    if (Math.abs (span) > 1e-12)
                         eventValue = (eventValue - vstMapping.min) / span;
                     eventValue = Math.max (0.0, Math.min (1.0, eventValue));
                 }
@@ -943,7 +936,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             }
         }
     }
-    
+
     private void parseTrackDevices (final Element trackElem,
                                     final Track track,
                                     final int trackIndex,

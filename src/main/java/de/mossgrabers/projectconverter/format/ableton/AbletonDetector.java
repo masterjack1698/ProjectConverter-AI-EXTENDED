@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.text.ParseException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,8 +69,8 @@ import com.bitwig.dawproject.timeline.Markers;
 
 import com.bitwig.dawproject.timeline.AutomationTarget;
 import com.bitwig.dawproject.timeline.RealPoint;
-import com.bitwig.dawproject.timeline.AutomationTarget;
-import com.bitwig.dawproject.timeline.RealPoint;
+import com.bitwig.dawproject.Send; 
+import com.bitwig.dawproject.SendType;
 
 
 /**
@@ -188,6 +189,58 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
     }
 
+    private static final double MIN_SEND_GAIN_THRESHOLD = 1e-4;
+    private static final double MAX_SEND_GAIN_LINEAR    = 1.0; // 0 dB unity gain
+
+    private static final class TrackSendInfo
+    {
+        private final int sendIndex;
+        private final String returnTrackName;
+        private final double gainLinear;
+        private final boolean enabled;
+        private final Points automationEnvelope;
+
+        private TrackSendInfo (final int sendIndex,
+                               final String returnTrackName,
+                               final double gainLinear,
+                               final boolean enabled,
+                               final Points automationEnvelope)
+        {
+            this.sendIndex = sendIndex;
+            this.returnTrackName = returnTrackName;
+            this.gainLinear = gainLinear;
+            this.enabled = enabled;
+            this.automationEnvelope = automationEnvelope;
+        }
+    }
+
+    private static double clampSendGainLinear (final double gain)
+    {
+        if (!Double.isFinite (gain))
+            return 0.0;
+        return Math.max (0.0, Math.min (MAX_SEND_GAIN_LINEAR, gain));
+    }
+
+    private List<String> collectReturnTrackNames (final Element root)
+    {
+        final List<String> names = new ArrayList<> ();
+        final NodeList returnTrackNodes = root.getElementsByTagName ("ReturnTrack");
+        for (int i = 0; i < returnTrackNodes.getLength (); i++)
+        {
+            final Element retElem = (Element) returnTrackNodes.item (i);
+            String retName = "Return " + (i + 1);
+
+            final Element nameElem = findDirectChildElement (retElem, "Name");
+            if (nameElem != null)
+            {
+                final Element effName = findDirectChildElement (nameElem, "EffectiveName");
+                if (effName != null && effName.hasAttribute ("Value") && !effName.getAttribute ("Value").isBlank ())
+                    retName = effName.getAttribute ("Value").trim ();
+            }
+            names.add (retName);
+        }
+        return names;
+    }
 
     private DawProjectContainer parseAbletonXml (final Document doc, final File sourceFile) throws IOException
     {
@@ -235,6 +288,10 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         project.arrangement.timeSignatureAutomation = new Points ();
         project.arrangement.tempoAutomation = null;
         project.arrangement.markers = new Markers ();
+
+        // Raccolta ReturnTrack in ordine di apparizione e automazioni per PointeeId
+        final List<Channel> returnChannels = parseReturnTracks (root, project, mediaFiles, container, tempo, sourceFile);
+        final Map<String, Points> envelopesByPointeeId = collectAutomationEnvelopesByPointeeId (root);
 
         // 2. Recupero nodi traccia effettivi
         final List<Element> trackElements = new ArrayList<> ();
@@ -300,16 +357,6 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             }
             track.name = trackName;
 
-            // Creazione Channel e Mixer + raccolta target ID per automazioni Volume/Pan
-            track.channel = new Channel ();
-            track.channel.name = trackName;
-            track.channel.role = isGroup ? MixerRole.MASTER : MixerRole.REGULAR;
-            track.channel.audioChannels = Integer.valueOf (2);
-            track.channel.devices = new ArrayList<> ();
-
-            final Map<String, RealParameter> targetIdToParam = new HashMap<> ();
-            parseTrackMixer (trackElem, track.channel, trackName, targetIdToParam);
-
             // Creazione della Lane di Arrangiamento
             final Lanes trackLane = new Lanes ();
             trackLane.track = track;
@@ -319,6 +366,17 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             final Clips trackClips = new Clips ();
             trackClips.timeUnit = TimeUnit.BEATS;
             trackLane.lanes.add (trackClips);
+
+            // Creazione Channel e Mixer + raccolta target ID per automazioni Volume/Pan e Sends
+            track.channel = new Channel ();
+            track.channel.name = trackName;
+            track.channel.role = isGroup ? MixerRole.MASTER : MixerRole.REGULAR;
+            track.channel.audioChannels = Integer.valueOf (2);
+            track.channel.devices = new ArrayList<> ();
+            track.channel.sends = new ArrayList<> ();
+
+            final Map<String, RealParameter> targetIdToParam = new HashMap<> ();
+            parseTrackMixer (trackElem, track.channel, trackLane, trackName, targetIdToParam, returnChannels, envelopesByPointeeId);
 
             // Parsing Plugins / VST3 + raccolta mapping parametri VST3
             final Map<String, VstParamMapping> vstParamMappings = new HashMap<> ();
@@ -389,7 +447,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             masterTrack.channel.audioChannels = Integer.valueOf (2);
             masterTrack.channel.devices = new ArrayList<> ();
 
-            parseTrackMixer (mainTrackElem, masterTrack.channel, "Master", null);
+            parseTrackMixer (mainTrackElem, masterTrack.channel, null, "Master", null, Collections.emptyList (), null);
             parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles, null);
 
             if (!masterTrack.channel.devices.isEmpty ())
@@ -414,7 +472,13 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         return "";
     }
 
-    private void parseTrackMixer (final Element trackElem, final Channel channel, final String trackName, final Map<String, RealParameter> targetIdToParam)
+    private void parseTrackMixer (final Element trackElem,
+                                  final Channel channel,
+                                  final Lanes trackLane,
+                                  final String trackName,
+                                  final Map<String, RealParameter> targetIdToParam,
+                                  final List<Channel> returnChannels,
+                                  final Map<String, Points> envelopesByPointeeId)
     {
         final NodeList mixerList = trackElem.getElementsByTagName ("Mixer");
         if (mixerList.getLength () == 0)
@@ -483,8 +547,292 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
         channel.solo = Boolean.valueOf (isSolo);
 
+        // 5. Sends (filtrati sopra -infinito / automazione, clampati a 1.0 / 0 dB)
+        parseTrackSends (mixerElem, channel, trackLane, trackName, returnChannels, envelopesByPointeeId);
+
         System.out.println ("[DEBUG-FLOW] Mixer per '" + trackName + "': Vol=" + volumeVal + " Pan=" + panVal + " Mute=" + isMuted + " Solo=" + isSolo);
     }
+
+    // START TRACK SENDS CODE, MIGHT BE UNIFIED WITH PREVIOUS METHODS
+    private static final double REAPER_AUX_MAX_LEVEL_DB = 12.0;
+
+    /**
+     * Calcola il valore da inserire in send.volume (con unit = Unit.LINEAR) affinché
+     * ReaperCreator.convertVolume(..., 12) produca esattamente il guadagno lineare
+     * desiderato in [0.0, 1.0] (0 dB ceiling), senza modificare ReaperCreator.
+     */
+    private static double toReaperSendVolumeParamValue (final double rawLinearGain)
+    {
+        final double desiredLinear = clampSendGainLinear (rawLinearGain);
+        if (desiredLinear <= 1e-9)
+            return 0.0;
+
+        final double desiredDb = 20.0 * Math.log10 (desiredLinear);
+        final double compensatedDb = desiredDb - REAPER_AUX_MAX_LEVEL_DB;
+        return Math.pow (10.0, compensatedDb / 20.0);
+    }
+
+    private Map<String, Points> collectAutomationEnvelopesByPointeeId (final Element root)
+    {
+        final Map<String, Points> result = new HashMap<> ();
+        final NodeList envelopesList = root.getElementsByTagName ("AutomationEnvelope");
+
+        for (int i = 0; i < envelopesList.getLength (); i++)
+        {
+            final Element envElem = (Element) envelopesList.item (i);
+            final Element targetElem = findDirectChildElement (envElem, "EnvelopeTarget");
+            final Element pointeeElem = targetElem != null ? findDirectChildElement (targetElem, "PointeeId") : null;
+            if (pointeeElem == null || !pointeeElem.hasAttribute ("Value"))
+                continue;
+
+            final String pointeeId = pointeeElem.getAttribute ("Value").trim ();
+            if (pointeeId.isEmpty ())
+                continue;
+
+            final Points points = new Points ();
+            points.timeUnit = TimeUnit.BEATS;
+
+            final NodeList floatEvents = envElem.getElementsByTagName ("FloatEvent");
+            for (int e = 0; e < floatEvents.getLength (); e++)
+            {
+                final Element fe = (Element) floatEvents.item (e);
+                if (!fe.hasAttribute ("Time") || !fe.hasAttribute ("Value"))
+                    continue;
+
+                final double eventTime = Double.parseDouble (fe.getAttribute ("Time"));
+                if (eventTime < 0.0)
+                    continue;
+
+                final double eventValue = Double.parseDouble (fe.getAttribute ("Value"));
+                if (!Double.isFinite (eventValue))
+                    continue;
+
+                final RealPoint pt = new RealPoint ();
+                pt.time = Double.valueOf (eventTime);
+                pt.value = Double.valueOf (eventValue);
+                pt.interpolation = Interpolation.LINEAR;
+                points.points.add (pt);
+            }
+
+            if (!points.points.isEmpty ())
+                result.putIfAbsent (pointeeId, points);
+        }
+
+        return result;
+    }
+
+    private static boolean hasEnvelopeAboveThreshold (final Points envelope, final double threshold)
+    {
+        if (envelope == null || envelope.points == null)
+            return false;
+
+        for (final Object obj : envelope.points)
+        {
+            if (obj instanceof final RealPoint rp && rp.value != null)
+            {
+                final double v = rp.value.doubleValue ();
+                if (Double.isFinite (v) && v > threshold)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static final double SEND_FLOOR_LINEAR = 0.00032; // ~ -70 dB floor in Ableton
+
+    private static double normalizeSendEnvelopeGainLinear (final double rawGain)
+    {
+        if (!Double.isFinite (rawGain) || rawGain <= SEND_FLOOR_LINEAR)
+            return 0.0;
+        return Math.min (MAX_SEND_GAIN_LINEAR, rawGain);
+    }
+
+    private List<Channel> parseReturnTracks (final Element root,
+                                                final Project project,
+                                                final AbletonMediaFiles mediaFiles,
+                                                final DawProjectContainer container,
+                                                final double tempo,
+                                                final File sourceFile)
+        {
+        final List<Channel> returnChannels = new ArrayList<> ();
+        final NodeList returnTrackNodes = root.getElementsByTagName ("ReturnTrack");
+
+        for (int i = 0; i < returnTrackNodes.getLength (); i++)
+        {
+            final Element retElem = (Element) returnTrackNodes.item (i);
+            int retIndex = i + 1;
+
+            String retName = "Return " + retIndex;
+            final Element nameElem = findDirectChildElement (retElem, "Name");
+            if (nameElem != null)
+            {
+                final Element effName = findDirectChildElement (nameElem, "EffectiveName");
+                if (effName != null && effName.hasAttribute ("Value") && !effName.getAttribute ("Value").isBlank ())
+                    retName = effName.getAttribute ("Value").trim ();
+            }
+
+            final Track retTrack = new Track ();
+            retTrack.name = retName;
+            retTrack.contentType = new ContentType[] { ContentType.AUDIO };
+
+            retTrack.channel = new Channel ();
+            retTrack.channel.name = retName;
+            retTrack.channel.role = MixerRole.EFFECT_TRACK;
+            retTrack.channel.audioChannels = Integer.valueOf (2);
+            retTrack.channel.devices = new ArrayList<> ();
+            retTrack.channel.sends = new ArrayList<> ();
+
+            final Lanes retLane = new Lanes ();
+            retLane.track = retTrack;
+            retLane.timeUnit = TimeUnit.BEATS;
+            retLane.lanes = new ArrayList<> ();
+
+            final Clips retClips = new Clips ();
+            retClips.timeUnit = TimeUnit.BEATS;
+            retLane.lanes.add (retClips);
+
+            final Map<String, RealParameter> targetIdToParam = new HashMap<> ();
+            parseTrackMixer (retElem, retTrack.channel, retLane, retName, targetIdToParam, Collections.emptyList (), null);
+
+            final Map<String, VstParamMapping> vstParamMappings = new HashMap<> ();
+            parseTrackDevices (retElem, retTrack, 1000 + retIndex, mediaFiles, vstParamMappings);
+
+            parseAudioClips (retElem, retClips, retName, tempo, sourceFile, mediaFiles, container);
+            parseTrackEnvelopes (retElem, retLane, retTrack.channel, targetIdToParam, vstParamMappings, retName);
+
+            project.structure.add (retTrack);
+            if (project.arrangement != null && project.arrangement.lanes != null)
+                project.arrangement.lanes.lanes.add (retLane);
+
+            returnChannels.add (retTrack.channel);
+            System.out.println ("[DEBUG-FLOW] ReturnTrack aggiunta: '" + retName + "' [idx=" + i + ", devices=" + retTrack.channel.devices.size () + "]");
+        }
+
+        return returnChannels;
+    }
+
+    private void parseTrackSends (final Element mixerElem,
+                                  final Channel sourceChannel,
+                                  final Lanes trackLane,
+                                  final String trackName,
+                                  final List<Channel> returnChannels,
+                                  final Map<String, Points> envelopesByPointeeId)
+    {
+        if (mixerElem == null || sourceChannel == null || returnChannels == null || returnChannels.isEmpty ())
+            return;
+
+        final Element sendsElem = findDirectChildElement (mixerElem, "Sends");
+        if (sendsElem == null)
+            return;
+
+        if (sourceChannel.sends == null)
+            sourceChannel.sends = new ArrayList<> ();
+
+        final NodeList holders = sendsElem.getElementsByTagName ("TrackSendHolder");
+        for (int i = 0; i < holders.getLength (); i++)
+        {
+            final Element holder = (Element) holders.item (i);
+            if (!holder.hasAttribute ("Id"))
+                continue;
+
+            final int sendIndex;
+            try
+            {
+                sendIndex = Integer.parseInt (holder.getAttribute ("Id").trim ());
+            }
+            catch (final NumberFormatException _)
+            {
+                continue;
+            }
+
+            if (sendIndex < 0 || sendIndex >= returnChannels.size ())
+                continue;
+
+            final Element sendElem = findDirectChildElement (holder, "Send");
+            if (sendElem == null)
+                continue;
+
+            double rawGainLinear = 0.0;
+            final Double manualVal = parseOptionalDoubleChild (sendElem, "Manual");
+            if (manualVal != null)
+                rawGainLinear = manualVal.doubleValue ();
+
+            double minGain = MIN_SEND_GAIN_THRESHOLD;
+            final Element rangeElem = findDirectChildElement (sendElem, "MidiControllerRange");
+            if (rangeElem != null)
+            {
+                final Double minVal = parseOptionalDoubleChild (rangeElem, "Min");
+                if (minVal != null && Double.isFinite (minVal.doubleValue ()))
+                    minGain = minVal.doubleValue ();
+            }
+
+            boolean enabled = true;
+            final Element enabledElem = findDirectChildElement (holder, "EnabledByUser");
+            if (enabledElem != null && enabledElem.hasAttribute ("Value"))
+                enabled = Boolean.parseBoolean (enabledElem.getAttribute ("Value"));
+
+            String targetId = null;
+            final Element autoTargetElem = findDirectChildElement (sendElem, "AutomationTarget");
+            if (autoTargetElem != null && autoTargetElem.hasAttribute ("Id"))
+                targetId = autoTargetElem.getAttribute ("Id").trim ();
+
+            final Points rawEnv = (targetId != null && !targetId.isEmpty () && envelopesByPointeeId != null)
+                    ? envelopesByPointeeId.get (targetId)
+                    : null;
+
+            final double threshold = Math.max (MIN_SEND_GAIN_THRESHOLD, minGain + 1e-7);
+            final boolean aboveManual = Double.isFinite (rawGainLinear) && rawGainLinear > threshold;
+            final boolean aboveAutomated = hasEnvelopeAboveThreshold (rawEnv, threshold);
+
+            if (!aboveManual && !aboveAutomated)
+                continue;
+
+            final Channel destChannel = returnChannels.get (sendIndex);
+            final double clampedGain = clampSendGainLinear (rawGainLinear);
+
+            final Send send = new Send ();
+            send.destination = destChannel;
+            send.type = SendType.POST;
+            send.enable = new BoolParameter ();
+            send.enable.value = Boolean.valueOf (enabled);
+
+            send.volume = new RealParameter ();
+            send.volume.unit = Unit.LINEAR;
+            send.volume.min = Double.valueOf (0.0);
+            send.volume.max = Double.valueOf (MAX_SEND_GAIN_LINEAR);
+            send.volume.value = Double.valueOf (toReaperSendVolumeParamValue (clampedGain));
+
+            sourceChannel.sends.add (send);
+
+            if (rawEnv != null && !rawEnv.points.isEmpty () && trackLane != null)
+            {
+                final Points clampedEnv = new Points ();
+                clampedEnv.timeUnit = TimeUnit.BEATS;
+                clampedEnv.target = new AutomationTarget ();
+                clampedEnv.target.parameter = send.volume;
+
+                for (final Object obj : rawEnv.points)
+                {
+                    if (obj instanceof final RealPoint srcPt && srcPt.time != null && srcPt.value != null)
+                    {
+                        final RealPoint dstPt = new RealPoint ();
+                        dstPt.time = srcPt.time;
+                        dstPt.value = Double.valueOf (normalizeSendEnvelopeGainLinear (srcPt.value.doubleValue ()));
+                        dstPt.interpolation = srcPt.interpolation != null ? srcPt.interpolation : Interpolation.LINEAR;
+                        clampedEnv.points.add (dstPt);
+                    }
+                }
+
+                if (!clampedEnv.points.isEmpty ())
+                    trackLane.lanes.add (clampedEnv);
+            }
+
+            System.out.println ("[DEBUG-FLOW] Send aggiunto su '" + trackName + "' -> '" + destChannel.name
+                    + "' [idx=" + sendIndex + ", rawGain=" + rawGainLinear + ", clampedGain=" + clampedGain
+                    + ", enabled=" + enabled + "]");
+        }
+    }
+    //END SENDS CODE
 
     private static void registerAutomationTargetId (final Element paramElem, final RealParameter parameter, final Map<String, RealParameter> targetIdToParam)
     {

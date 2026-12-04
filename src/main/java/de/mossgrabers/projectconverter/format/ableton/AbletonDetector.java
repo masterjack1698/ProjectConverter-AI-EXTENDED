@@ -202,33 +202,39 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
     private static final double MIN_SEND_GAIN_THRESHOLD = 1e-4;
     private static final double MAX_SEND_GAIN_LINEAR    = 1.0; // 0 dB unity gain
 
-    private static final class TrackSendInfo
-    {
-        private final int sendIndex;
-        private final String returnTrackName;
-        private final double gainLinear;
-        private final boolean enabled;
-        private final Points automationEnvelope;
-
-        private TrackSendInfo (final int sendIndex,
-                               final String returnTrackName,
-                               final double gainLinear,
-                               final boolean enabled,
-                               final Points automationEnvelope)
-        {
-            this.sendIndex = sendIndex;
-            this.returnTrackName = returnTrackName;
-            this.gainLinear = gainLinear;
-            this.enabled = enabled;
-            this.automationEnvelope = automationEnvelope;
-        }
-    }
-
     private static double clampSendGainLinear (final double gain)
     {
         if (!Double.isFinite (gain))
             return 0.0;
         return Math.max (0.0, Math.min (MAX_SEND_GAIN_LINEAR, gain));
+    }
+
+    private static final class PendingSidechainLink
+    {
+        private final String targetValue;
+        private final String upperDisplayString;
+        private final String lowerDisplayString;
+        private final double gainLinear;
+        private final Channel destChannel;
+        private final String destTrackName;
+        private final String pluginName;
+
+        private PendingSidechainLink (final String targetValue,
+                                      final String upperDisplayString,
+                                      final String lowerDisplayString,
+                                      final double gainLinear,
+                                      final Channel destChannel,
+                                      final String destTrackName,
+                                      final String pluginName)
+        {
+            this.targetValue = targetValue;
+            this.upperDisplayString = upperDisplayString;
+            this.lowerDisplayString = lowerDisplayString;
+            this.gainLinear = gainLinear;
+            this.destChannel = destChannel;
+            this.destTrackName = destTrackName;
+            this.pluginName = pluginName;
+        }
     }
 
     private DawProjectContainer parseAbletonXml (final Document doc, final File sourceFile) throws IOException
@@ -305,10 +311,13 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
 
         System.out.println ("[DEBUG-FLOW] Tracce totali (incluse GroupTrack): " + trackElements.size ());
 
-        // Mappe per la gerarchia Parent-Child
+        // Mappe per la gerarchia Parent-Child e lookup Sidechain
         final Map<String, Track> idToTrackMap = new HashMap<> ();
         final Map<String, Lanes> idToLaneMap = new HashMap<> ();
         final Map<Track, String> trackToParentIdMap = new HashMap<> ();
+        final Map<String, Channel> idToChannelMap = new HashMap<> ();
+        final Map<String, Channel> nameToChannelMap = new HashMap<> ();
+        final List<PendingSidechainLink> pendingSidechains = new ArrayList<> ();
         final List<Track> orderedTracks = new ArrayList<> ();
 
         int trackIndex = 0;
@@ -364,12 +373,15 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             track.channel.devices = new ArrayList<> ();
             track.channel.sends = new ArrayList<> ();
 
+            idToChannelMap.put (trackId, track.channel);
+            nameToChannelMap.putIfAbsent (trackName, track.channel);
+
             final Map<String, RealParameter> targetIdToParam = new HashMap<> ();
             parseTrackMixer (trackElem, track.channel, trackLane, trackName, targetIdToParam, returnChannels, envelopesByPointeeId);
 
-            // Parsing Plugins / VST3 + raccolta mapping parametri VST3
+            // Parsing Plugins / VST3 + raccolta mapping parametri VST3 + SideChain pendenti
             final Map<String, VstParamMapping> vstParamMappings = new HashMap<> ();
-            parseTrackDevices (trackElem, track, trackIndex, mediaFiles, vstParamMappings);
+            parseTrackDevices (trackElem, track, trackIndex, mediaFiles, vstParamMappings, pendingSidechains);
 
             if (isMidi)
             {
@@ -437,12 +449,54 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             masterTrack.channel.devices = new ArrayList<> ();
 
             parseTrackMixer (mainTrackElem, masterTrack.channel, null, "Master", null, Collections.emptyList (), null);
-            parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles, null);
+            parseTrackDevices (mainTrackElem, masterTrack, 0, mediaFiles, null, pendingSidechains);
 
             if (!masterTrack.channel.devices.isEmpty ())
             {
                 project.structure.add (masterTrack);
                 System.out.println ("[DEBUG-FLOW] Master track aggiunta con " + masterTrack.channel.devices.size () + " plugin VST3.");
+            }
+        }
+
+        // Risoluzione posticipata dei link SideChain dopo che tutte le tracce sono state mappate
+        for (final PendingSidechainLink link : pendingSidechains)
+        {
+            final Channel sourceChannel = resolveSidechainSourceChannel (link.targetValue, link.upperDisplayString, idToChannelMap, nameToChannelMap);
+            System.out.println ("[DEBUG-SIDECHAIN-CHK] dest=" + link.destTrackName
+                    + " target=" + link.targetValue
+                    + " upper=" + link.upperDisplayString
+                    + " sourceChannel=" + (sourceChannel != null ? sourceChannel.name : "NULL")
+                    + " mapKeys=" + idToChannelMap.keySet ()
+                    + " mapNames=" + nameToChannelMap.keySet ());
+
+            if (sourceChannel != null && sourceChannel != link.destChannel)
+            {
+                SendType sendType = SendType.POST;
+                final String lower = link.lowerDisplayString != null ? link.lowerDisplayString.toLowerCase () : "";
+                final String target = link.targetValue != null ? link.targetValue.toLowerCase () : "";
+                if (lower.contains ("pre") || target.contains ("prefx") || target.contains ("pre-fx"))
+                    sendType = SendType.PRE;
+
+                if (sourceChannel.sends == null)
+                    sourceChannel.sends = new ArrayList<> ();
+
+                final Send scSend = new Send ();
+                scSend.destination = link.destChannel;
+                scSend.type = sendType;
+                scSend.enable = new BoolParameter ();
+                scSend.enable.value = Boolean.TRUE;
+                scSend.volume = new RealParameter ();
+                scSend.volume.unit = Unit.LINEAR;
+                scSend.volume.min = Double.valueOf (0.0);
+                scSend.volume.max = Double.valueOf (MAX_SEND_GAIN_LINEAR);
+                scSend.volume.value = Double.valueOf (toReaperSendVolumeParamValue (link.gainLinear));
+
+                sourceChannel.sends.add (scSend);
+                if (link.destChannel.audioChannels == null || link.destChannel.audioChannels.intValue () < 4)
+                    link.destChannel.audioChannels = Integer.valueOf (4);
+
+                System.out.println ("[DEBUG-SIDECHAIN] '" + sourceChannel.name + "' -> '" + link.destTrackName
+                        + "' su plugin '" + link.pluginName + "' (3/4), gain=" + link.gainLinear + ", type=" + sendType);
             }
         }
 
@@ -454,7 +508,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                     : tempo;
             convertVst3EnvelopesToSeconds (project.arrangement.lanes, baseTempo, project.arrangement.tempoAutomation);
         }
-        
+
         System.out.println ("[DEBUG-CHECK] Lanes arrangiamento: " + (project.arrangement != null && project.arrangement.lanes != null ? project.arrangement.lanes.lanes.size () : -1));
         return container;
     }
@@ -548,6 +602,46 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         parseTrackSends (mixerElem, channel, trackLane, trackName, returnChannels, envelopesByPointeeId);
 
         System.out.println ("[DEBUG-FLOW] Mixer per '" + trackName + "': Vol=" + volumeVal + " Pan=" + panVal + " Mute=" + isMuted + " Solo=" + isSolo);
+    }
+
+    // SIDECHAIN AUX HELPER
+    private Channel resolveSidechainSourceChannel (final String targetVal,
+                                                    final String displayName,
+                                                    final Map<String, Channel> idToChannelMap,
+                                                    final Map<String, Channel> nameToChannelMap)
+    {
+        if (targetVal != null && !targetVal.isBlank ())
+        {
+            // Esempio atteso: "AudioIn/Track.23/PostFxOut"
+            final String[] parts = targetVal.trim ().split ("/");
+            for (final String part : parts)
+            {
+                if (part.startsWith ("Track."))
+                {
+                    final String trackId = part.substring ("Track.".length ()).trim ();
+                    if (!trackId.isEmpty () && idToChannelMap != null && idToChannelMap.containsKey (trackId))
+                        return idToChannelMap.get (trackId);
+                }
+            }
+        }
+
+        if (displayName != null && !displayName.isBlank () && nameToChannelMap != null)
+        {
+            final String trimmed = displayName.trim ();
+            if (nameToChannelMap.containsKey (trimmed))
+                return nameToChannelMap.get (trimmed);
+
+            // Gestisce eventuali prefissi tipo "2-Audio" se il nome traccia è "Audio"
+            final int dashIdx = trimmed.indexOf ('-');
+            if (dashIdx >= 0 && dashIdx + 1 < trimmed.length ())
+            {
+                final String stripped = trimmed.substring (dashIdx + 1).trim ();
+                if (nameToChannelMap.containsKey (stripped))
+                    return nameToChannelMap.get (stripped);
+            }
+        }
+
+        return null;
     }
 
     // START TRACK SENDS CODE, MIGHT BE UNIFIED WITH PREVIOUS METHODS
@@ -692,7 +786,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             parseTrackMixer (retElem, retTrack.channel, retLane, retName, targetIdToParam, Collections.emptyList (), null);
 
             final Map<String, VstParamMapping> vstParamMappings = new HashMap<> ();
-            parseTrackDevices (retElem, retTrack, 1000 + retIndex, mediaFiles, vstParamMappings);
+            parseTrackDevices (retElem, retTrack, 1000 + retIndex, mediaFiles, vstParamMappings, null);
 
             parseAudioClips (retElem, retClips, retName, tempo, sourceFile, mediaFiles, container);
             parseTrackEnvelopes (retElem, retLane, retTrack.channel, targetIdToParam, vstParamMappings, retName);
@@ -948,7 +1042,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                                     final Track track,
                                     final int trackIndex,
                                     final AbletonMediaFiles mediaFiles,
-                                    final Map<String, VstParamMapping> vstParamMappings)
+                                    final Map<String, VstParamMapping> vstParamMappings,
+                                    final List<PendingSidechainLink> pendingSidechains)
     {
         final NodeList pluginDevices = trackElem.getElementsByTagName ("PluginDevice");
         for (int i = 0; i < pluginDevices.getLength (); i++)
@@ -1106,6 +1201,65 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 catch (final Exception e)
                 {
                     System.out.println ("[DEBUG-WARN] Preset non conforme scartato per evitare crash di Reaper: " + e.getMessage ());
+                }
+            }
+
+            // Registrazione SideChain pendente (verrà risolta dopo aver mappato tutte le tracce)
+            final Element sideChainElem = findDirectChildElement (pluginDevElem, "SideChain");
+            if (sideChainElem != null && track.channel != null && pendingSidechains != null)
+            {
+                boolean scOn = false;
+                final Element scOnOffElem = findDirectChildElement (sideChainElem, "OnOff");
+                if (scOnOffElem != null)
+                {
+                    final Element scManualElem = findDirectChildElement (scOnOffElem, "Manual");
+                    if (scManualElem != null && scManualElem.hasAttribute ("Value"))
+                    {
+                        final String rawOn = scManualElem.getAttribute ("Value").trim ();
+                        if ("true".equalsIgnoreCase (rawOn) || "false".equalsIgnoreCase (rawOn))
+                        {
+                            scOn = Boolean.parseBoolean (rawOn);
+                        }
+                        else
+                        {
+                            try
+                            {
+                                scOn = Double.parseDouble (rawOn) > 0.5;
+                            }
+                            catch (final NumberFormatException _)
+                            {
+                                scOn = false;
+                            }
+                        }
+                    }
+                }
+
+                if (scOn)
+                {
+                    final Element routedInputElem = findDirectChildElement (sideChainElem, "RoutedInput");
+                    final Element routableElem = routedInputElem != null ? findDirectChildElement (routedInputElem, "Routable") : null;
+                    final Element targetElem = routableElem != null ? findDirectChildElement (routableElem, "Target") : null;
+                    final Element upperElem = routableElem != null ? findDirectChildElement (routableElem, "UpperDisplayString") : null;
+                    final Element lowerElem = routedInputElem != null ? findDirectChildElement (routedInputElem, "LowerDisplayString") : null;
+                    final Element lowerRoutableElem = lowerElem != null ? lowerElem : (routableElem != null ? findDirectChildElement (routableElem, "LowerDisplayString") : null);
+
+                    double scGainLinear = 1.0;
+                    if (routedInputElem != null)
+                    {
+                        final Element volElem = findDirectChildElement (routedInputElem, "Volume");
+                        final Double manualGain = volElem != null ? parseOptionalDoubleChild (volElem, "Manual") : null;
+                        if (manualGain != null && Double.isFinite (manualGain.doubleValue ()))
+                            scGainLinear = clampSendGainLinear (manualGain.doubleValue ());
+                    }
+
+                    pendingSidechains.add (new PendingSidechainLink (
+                            targetElem != null && targetElem.hasAttribute ("Value") ? targetElem.getAttribute ("Value").trim () : "",
+                            upperElem != null && upperElem.hasAttribute ("Value") ? upperElem.getAttribute ("Value").trim () : "",
+                            lowerRoutableElem != null && lowerRoutableElem.hasAttribute ("Value") ? lowerRoutableElem.getAttribute ("Value").trim () : "",
+                            scGainLinear,
+                            track.channel,
+                            track.name,
+                            pluginName));
                 }
             }
 

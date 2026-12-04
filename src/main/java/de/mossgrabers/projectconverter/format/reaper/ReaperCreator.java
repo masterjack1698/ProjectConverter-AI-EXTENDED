@@ -544,7 +544,19 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
                     final String mode = send.type == null || send.type == SendType.POST ? "0" : "1";
                     final String volume = this.convertVolume (send.volume, 12);
                     final String pan = this.getValueAsString (send.pan, Unit.NORMALIZED, "0");
-                    addNode (auxChunk, ReaperTags.TRACK_AUX_RECEIVE, index.toString (), mode, volume, pan, isMuted ? "1" : "0");
+
+                    final boolean isSidechain = send.destination.audioChannels != null
+                            && send.destination.audioChannels.intValue () >= 4;
+
+                    if (isSidechain)
+                    {
+                        // Canale di destinazione 2 (0-based) = canali 3/4 in REAPER
+                        addNode (auxChunk, ReaperTags.TRACK_AUX_RECEIVE, index.toString (), mode, volume, pan, isMuted ? "1" : "0", "0", "0", "0", "2", "-1:U", "31", "-1", "''");
+                    }
+                    else
+                    {
+                        addNode (auxChunk, ReaperTags.TRACK_AUX_RECEIVE, index.toString (), mode, volume, pan, isMuted ? "1" : "0");
+                    }
                 }
             }
         }
@@ -749,9 +761,11 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
 
         final Channel channel = track.channel;
 
-        // Number of channels
-        if (channel.audioChannels != null)
-            addNode (trackChunk, ReaperTags.TRACK_NUMBER_OF_CHANNELS, channel.audioChannels.toString ());
+        // Number of channels (almeno 4 se la traccia riceve sidechain su 3/4)
+        int numChannels = channel.audioChannels != null ? channel.audioChannels.intValue () : 2;
+        if (channel.audioChannels != null && channel.audioChannels.intValue () >= 4)
+            numChannels = Math.max (numChannels, 4);
+        addNode (trackChunk, ReaperTags.TRACK_NUMBER_OF_CHANNELS, Integer.toString (numChannels));
 
         // Volume & Panorama
         if (channel.volume != null && channel.pan != null)

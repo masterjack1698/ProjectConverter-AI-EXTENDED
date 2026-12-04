@@ -218,6 +218,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         private final Channel destChannel;
         private final String destTrackName;
         private final String pluginName;
+        private final Vst3Plugin targetPlugin;
 
         private PendingSidechainLink (final String targetValue,
                                       final String upperDisplayString,
@@ -225,7 +226,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                                       final double gainLinear,
                                       final Channel destChannel,
                                       final String destTrackName,
-                                      final String pluginName)
+                                      final String pluginName,
+                                      final Vst3Plugin targetPlugin)
         {
             this.targetValue = targetValue;
             this.upperDisplayString = upperDisplayString;
@@ -234,6 +236,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             this.destChannel = destChannel;
             this.destTrackName = destTrackName;
             this.pluginName = pluginName;
+            this.targetPlugin = targetPlugin;
         }
     }
 
@@ -458,19 +461,35 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
             }
         }
 
-        // Risoluzione posticipata dei link SideChain dopo che tutte le tracce sono state mappate
+        // Risoluzione multi-sidechain per traccia di destinazione: coppie 3/4 (idx 2), 5/6 (idx 4), 7/8 (idx 6)...
+        final Map<Channel, Map<Channel, Integer>> destToSourceAuxIndex = new HashMap<> ();
+        final Map<Channel, Integer> destNextPairIndex = new HashMap<> ();
+
         for (final PendingSidechainLink link : pendingSidechains)
         {
             final Channel sourceChannel = resolveSidechainSourceChannel (link.targetValue, link.upperDisplayString, idToChannelMap, nameToChannelMap);
             System.out.println ("[DEBUG-SIDECHAIN-CHK] dest=" + link.destTrackName
+                    + " plugin=" + link.pluginName
                     + " target=" + link.targetValue
                     + " upper=" + link.upperDisplayString
-                    + " sourceChannel=" + (sourceChannel != null ? sourceChannel.name : "NULL")
-                    + " mapKeys=" + idToChannelMap.keySet ()
-                    + " mapNames=" + nameToChannelMap.keySet ());
+                    + " sourceChannel=" + (sourceChannel != null ? sourceChannel.name : "NULL"));
 
             if (sourceChannel != null && sourceChannel != link.destChannel)
             {
+                final Map<Channel, Integer> sourceMap = destToSourceAuxIndex.computeIfAbsent (link.destChannel, _ -> new HashMap<> ());
+                final Integer auxChannelIdx;
+                if (sourceMap.containsKey (sourceChannel))
+                {
+                    auxChannelIdx = sourceMap.get (sourceChannel);
+                }
+                else
+                {
+                    final int pairOrder = destNextPairIndex.getOrDefault (link.destChannel, Integer.valueOf (0)).intValue ();
+                    auxChannelIdx = Integer.valueOf (2 + pairOrder * 2); // 2 -> 3/4, 4 -> 5/6, 6 -> 7/8
+                    sourceMap.put (sourceChannel, auxChannelIdx);
+                    destNextPairIndex.put (link.destChannel, Integer.valueOf (pairOrder + 1));
+                }
+
                 SendType sendType = SendType.POST;
                 final String lower = link.lowerDisplayString != null ? link.lowerDisplayString.toLowerCase () : "";
                 final String target = link.targetValue != null ? link.targetValue.toLowerCase () : "";
@@ -492,11 +511,16 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 scSend.volume.value = Double.valueOf (toReaperSendVolumeParamValue (link.gainLinear));
 
                 sourceChannel.sends.add (scSend);
-                if (link.destChannel.audioChannels == null || link.destChannel.audioChannels.intValue () < 4)
-                    link.destChannel.audioChannels = Integer.valueOf (4);
+
+                final int totalPairs = destNextPairIndex.getOrDefault (link.destChannel, Integer.valueOf (1)).intValue ();
+                final int requiredChannels = 2 + totalPairs * 2;
+                if (link.destChannel.audioChannels == null || link.destChannel.audioChannels.intValue () < requiredChannels)
+                    link.destChannel.audioChannels = Integer.valueOf (requiredChannels);
 
                 System.out.println ("[DEBUG-SIDECHAIN] '" + sourceChannel.name + "' -> '" + link.destTrackName
-                        + "' su plugin '" + link.pluginName + "' (3/4), gain=" + link.gainLinear + ", type=" + sendType);
+                        + "' su plugin '" + link.pluginName + "' auxStartIdx=" + auxChannelIdx
+                        + " (canali " + (auxChannelIdx.intValue () + 1) + "/" + (auxChannelIdx.intValue () + 2) + ")"
+                        + ", nchan=" + link.destChannel.audioChannels + ", gain=" + link.gainLinear);
             }
         }
 
@@ -1259,7 +1283,8 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                             scGainLinear,
                             track.channel,
                             track.name,
-                            pluginName));
+                            pluginName,
+                            vst3));
                 }
             }
 

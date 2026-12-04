@@ -545,13 +545,13 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
                     final String volume = this.convertVolume (send.volume, 12);
                     final String pan = this.getValueAsString (send.pan, Unit.NORMALIZED, "0");
 
-                    final boolean isSidechain = send.destination.audioChannels != null
-                            && send.destination.audioChannels.intValue () >= 4;
-
-                    if (isSidechain)
+                    final int destChannels = send.destination.audioChannels != null ? send.destination.audioChannels.intValue () : 2;
+                    if (destChannels >= 4)
                     {
-                        // Canale di destinazione 2 (0-based) = canali 3/4 in REAPER
-                        addNode (auxChunk, ReaperTags.TRACK_AUX_RECEIVE, index.toString (), mode, volume, pan, isMuted ? "1" : "0", "0", "0", "0", "2", "-1:U", "31", "-1", "''");
+                        final int pairIndex = parameters.destSendPairCount.getOrDefault (send.destination, Integer.valueOf (0)).intValue ();
+                        final int auxChannelIdx = 2 + pairIndex * 2;
+                        parameters.destSendPairCount.put (send.destination, Integer.valueOf (pairIndex + 1));
+                        addNode (auxChunk, ReaperTags.TRACK_AUX_RECEIVE, index.toString (), mode, volume, pan, isMuted ? "1" : "0", "0", "0", "0", Integer.toString (auxChannelIdx), "-1:U", "31", "-1", "''");
                     }
                     else
                     {
@@ -763,8 +763,10 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
 
         // Number of channels (almeno 4 se la traccia riceve sidechain su 3/4)
         int numChannels = channel.audioChannels != null ? channel.audioChannels.intValue () : 2;
-        if (channel.audioChannels != null && channel.audioChannels.intValue () >= 4)
-            numChannels = Math.max (numChannels, 4);
+        if (numChannels < 2)
+            numChannels = 2;
+        if (numChannels % 2 != 0)
+            numChannels++;
         addNode (trackChunk, ReaperTags.TRACK_NUMBER_OF_CHANNELS, Integer.toString (numChannels));
 
         // Volume & Panorama
@@ -1989,17 +1991,18 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
 
     private static class Parameters
     {
-        private Points                    tempoEnvelope;
-        private Points                    signatureEnvelope;
-        private Double                    tempo;
-        private int                       numerator;
-        private int                       denominator;
-        private final Set<String>         audioFiles     = new HashSet<> ();
-        private boolean                   destinationIsBeats;
+        private Points                         tempoEnvelope;
+        private Points                         signatureEnvelope;
+        private Double                         tempo;
+        private int                            numerator;
+        private int                            denominator;
+        private final Set<String>              audioFiles         = new HashSet<> ();
+        private boolean                        destinationIsBeats;
 
-        private final Map<Track, Chunk>   chunkMapping   = new HashMap<> ();
-        private final Map<Channel, Track> channelMapping = new HashMap<> ();
-        private final Map<Track, Integer> trackMapping   = new HashMap<> ();
+        private final Map<Track, Chunk>        chunkMapping       = new HashMap<> ();
+        private final Map<Channel, Track>      channelMapping     = new HashMap<> ();
+        private final Map<Track, Integer>      trackMapping       = new HashMap<> ();
+        private final Map<Channel, Integer>    destSendPairCount  = new HashMap<> ();
         private final Map<Parameter, DeviceParameter> deviceParameters = new HashMap<> ();
     }
 

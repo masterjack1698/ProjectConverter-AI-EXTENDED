@@ -1066,13 +1066,22 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                     chunks.add (ctrlBytes);
             }
 
+            boolean isEnabled = true;
+            final Element onElem = findDirectChildElement (pluginDevElem, "On");
+            if (onElem != null)
+            {
+                final Element manualElem = findDirectChildElement (onElem, "Manual");
+                if (manualElem != null && manualElem.hasAttribute ("Value"))
+                    isEnabled = Boolean.parseBoolean (manualElem.getAttribute ("Value").trim ());
+            }
+
             final Vst3Plugin vst3 = new Vst3Plugin ();
             vst3.deviceName = pluginName;
             vst3.deviceID = deviceId;
-            vst3.deviceVendor = "Arturia";
+            vst3.deviceVendor = null;
             vst3.deviceRole = role;
             vst3.enabled = new BoolParameter ();
-            vst3.enabled.value = Boolean.TRUE;
+            vst3.enabled.value = Boolean.valueOf (isEnabled);
 
             if (!chunks.isEmpty ())
             {

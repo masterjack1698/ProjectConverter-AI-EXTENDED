@@ -209,6 +209,15 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         return Math.max (0.0, Math.min (MAX_SEND_GAIN_LINEAR, gain));
     }
 
+    /**
+     * Identifies one sidechain signal on a destination track: the same source with the same tap
+     * (pre/post) and the same gain can be shared by several plugins, otherwise a separate stereo
+     * pair is needed.
+     */
+    private record SidechainKey (Channel source, SendType type, long gainMilli)
+    {
+    }
+
     private static final class PendingSidechainLink
     {
         private final String targetValue;
@@ -462,7 +471,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
         }
 
         // Risoluzione multi-sidechain per traccia di destinazione: coppie 3/4 (idx 2), 5/6 (idx 4), 7/8 (idx 6)...
-        final Map<Channel, Map<Channel, Integer>> destToSourceAuxIndex = new HashMap<> ();
+        final Map<Channel, Map<SidechainKey, Integer>> destToSourceAuxIndex = new HashMap<> ();
         final Map<Channel, Integer> destNextPairIndex = new HashMap<> ();
 
         for (final PendingSidechainLink link : pendingSidechains)
@@ -476,25 +485,38 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
 
             if (sourceChannel != null && sourceChannel != link.destChannel)
             {
-                final Map<Channel, Integer> sourceMap = destToSourceAuxIndex.computeIfAbsent (link.destChannel, _ -> new HashMap<> ());
-                final Integer auxChannelIdx;
-                if (sourceMap.containsKey (sourceChannel))
-                {
-                    auxChannelIdx = sourceMap.get (sourceChannel);
-                }
-                else
-                {
-                    final int pairOrder = destNextPairIndex.getOrDefault (link.destChannel, Integer.valueOf (0)).intValue ();
-                    auxChannelIdx = Integer.valueOf (2 + pairOrder * 2); // 2 -> 3/4, 4 -> 5/6, 6 -> 7/8
-                    sourceMap.put (sourceChannel, auxChannelIdx);
-                    destNextPairIndex.put (link.destChannel, Integer.valueOf (pairOrder + 1));
-                }
-
                 SendType sendType = SendType.POST;
                 final String lower = link.lowerDisplayString != null ? link.lowerDisplayString.toLowerCase () : "";
                 final String target = link.targetValue != null ? link.targetValue.toLowerCase () : "";
                 if (lower.contains ("pre") || target.contains ("prefx") || target.contains ("pre-fx"))
                     sendType = SendType.PRE;
+
+                // Plugins using the same source with the same tap and gain share one pair, if they
+                // differ (e.g. pre and post FX or different gain) each gets its own pair
+                final SidechainKey key = new SidechainKey (sourceChannel, sendType, Math.round (link.gainLinear * 1000.0));
+                final Map<SidechainKey, Integer> sourceMap = destToSourceAuxIndex.computeIfAbsent (link.destChannel, _ -> new HashMap<> ());
+                final Integer auxChannelIdx;
+                boolean isNewPair = false;
+                if (sourceMap.containsKey (key))
+                {
+                    auxChannelIdx = sourceMap.get (key);
+                }
+                else
+                {
+                    final int pairOrder = destNextPairIndex.getOrDefault (link.destChannel, Integer.valueOf (0)).intValue ();
+                    auxChannelIdx = Integer.valueOf (2 + pairOrder * 2); // 2 -> 3/4, 4 -> 5/6, 6 -> 7/8
+                    sourceMap.put (key, auxChannelIdx);
+                    destNextPairIndex.put (link.destChannel, Integer.valueOf (pairOrder + 1));
+                    isNewPair = true;
+                }
+
+                // Tell the destination format on which channels the plugin expects the sidechain
+                if (link.targetPlugin != null)
+                    container.getRoutingHints ().setSidechainChannel (link.targetPlugin, auxChannelIdx.intValue ());
+
+                // Same signal already routed to this destination pair: do not duplicate the send
+                if (!isNewPair)
+                    continue;
 
                 if (sourceChannel.sends == null)
                     sourceChannel.sends = new ArrayList<> ();
@@ -511,6 +533,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                 scSend.volume.value = Double.valueOf (toReaperSendVolumeParamValue (link.gainLinear));
 
                 sourceChannel.sends.add (scSend);
+                container.getRoutingHints ().setSendDestinationChannel (scSend, auxChannelIdx.intValue ());
 
                 final int totalPairs = destNextPairIndex.getOrDefault (link.destChannel, Integer.valueOf (1)).intValue ();
                 final int requiredChannels = 2 + totalPairs * 2;

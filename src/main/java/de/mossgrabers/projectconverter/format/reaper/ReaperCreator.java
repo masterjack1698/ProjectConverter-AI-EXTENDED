@@ -74,6 +74,7 @@ import de.mossgrabers.projectconverter.core.AbstractCoreTask;
 import de.mossgrabers.projectconverter.core.DawProjectContainer;
 import de.mossgrabers.projectconverter.core.IDestinationFormat;
 import de.mossgrabers.projectconverter.core.IMediaFiles;
+import de.mossgrabers.projectconverter.core.RoutingHints;
 import de.mossgrabers.projectconverter.core.TempoConverter;
 import de.mossgrabers.projectconverter.core.TimeUtils;
 import de.mossgrabers.projectconverter.format.Conversions;
@@ -206,6 +207,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
     public void write (final DawProjectContainer dawProject, final File outputPath) throws IOException
     {
         final Parameters parameters = new Parameters ();
+        parameters.routingHints = dawProject.getRoutingHints ();
 
         final Chunk rootChunk = new Chunk ();
         final Project project = dawProject.getProject ();
@@ -546,11 +548,20 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
                     final String pan = this.getValueAsString (send.pan, Unit.NORMALIZED, "0");
 
                     final int destChannels = send.destination.audioChannels != null ? send.destination.audioChannels.intValue () : 2;
-                    if (destChannels >= 4)
+                    // If the source format specified the destination channels, use them, otherwise
+                    // assign the next free stereo pair
+                    final Integer hintedChannel = parameters.routingHints.getSendDestinationChannel (send);
+                    if (hintedChannel != null || destChannels >= 4)
                     {
-                        final int pairIndex = parameters.destSendPairCount.getOrDefault (send.destination, Integer.valueOf (0)).intValue ();
-                        final int auxChannelIdx = 2 + pairIndex * 2;
-                        parameters.destSendPairCount.put (send.destination, Integer.valueOf (pairIndex + 1));
+                        final int auxChannelIdx;
+                        if (hintedChannel != null)
+                            auxChannelIdx = hintedChannel.intValue ();
+                        else
+                        {
+                            final int pairIndex = parameters.destSendPairCount.getOrDefault (send.destination, Integer.valueOf (0)).intValue ();
+                            auxChannelIdx = 2 + pairIndex * 2;
+                            parameters.destSendPairCount.put (send.destination, Integer.valueOf (pairIndex + 1));
+                        }
                         addNode (auxChunk, ReaperTags.TRACK_AUX_RECEIVE, index.toString (), mode, volume, pan, isMuted ? "1" : "0", "0", "0", "0", Integer.toString (auxChannelIdx), "-1:U", "31", "-1", "''");
                     }
                     else
@@ -583,7 +594,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         for (final Device device: devices)
             if (device.state != null)
             {
-                this.convertDevice (device, fxChunk, mediaFiles, isTrackActive);
+                this.convertDevice (device, fxChunk, mediaFiles, isTrackActive, parameters);
                 if (device instanceof Vst2Plugin || device instanceof Vst3Plugin)
                 {
                     final List<Node> nodes = fxChunk.getChildNodes ();
@@ -603,14 +614,14 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
      * @param isTrackActive Is the track active?
      * @throws IOException Could not create the VST chunks
      */
-    private void convertDevice (final Device device, final Chunk fxChunk, final IMediaFiles mediaFiles, final boolean isTrackActive) throws IOException
+    private void convertDevice (final Device device, final Chunk fxChunk, final IMediaFiles mediaFiles, final boolean isTrackActive, final Parameters parameters) throws IOException
     {
         final boolean bypass = !getBoolValue (device.enabled, true);
         final boolean offline = !isTrackActive || device.loaded != null && !device.loaded.booleanValue ();
         addNode (fxChunk, ReaperTags.FXCHAIN_BYPASS, bypass ? "1" : "0", offline ? "1" : "0");
 
         if (device instanceof Vst2Plugin || device instanceof Vst3Plugin)
-            this.convertVstDevice (device, fxChunk, mediaFiles);
+            this.convertVstDevice (device, fxChunk, mediaFiles, parameters);
         else if (device instanceof final ClapPlugin clapPlugin)
             this.convertClapDevice (clapPlugin, fxChunk, mediaFiles);
         else if (device instanceof BuiltinDevice)
@@ -632,7 +643,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
      * @param mediaFiles Access to additional media files
      * @throws IOException Could not create the VST chunks
      */
-    private void convertVstDevice (final Device device, final Chunk fxChunk, final IMediaFiles mediaFiles) throws IOException
+    private void convertVstDevice (final Device device, final Chunk fxChunk, final IMediaFiles mediaFiles, final Parameters parameters) throws IOException
     {
         // Create the Reaper device ID for the VST chunk
         final StringBuilder id = new StringBuilder ();
@@ -667,7 +678,11 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         final Chunk vstChunk = addChunk (fxChunk, ReaperTags.CHUNK_VST, createDeviceName (device), "\"\"", "0", "\"\"", id.toString ());
         try (final InputStream in = mediaFiles.stream (device.state.path))
         {
-            new VstChunkHandler (device instanceof Vst2Plugin, null).fileToChunk (in, vstChunk);
+            final VstChunkHandler handler = new VstChunkHandler (device instanceof Vst2Plugin, null);
+            final Integer sidechainChannel = parameters.routingHints.getSidechainChannel (device);
+            if (sidechainChannel != null)
+                handler.setSidechainChannel (sidechainChannel.intValue ());
+            handler.fileToChunk (in, vstChunk);
         }
         catch (final FileNotFoundException _)
         {
@@ -1998,6 +2013,7 @@ public class ReaperCreator extends AbstractCoreTask implements IDestinationForma
         private int                            denominator;
         private final Set<String>              audioFiles         = new HashSet<> ();
         private boolean                        destinationIsBeats;
+        private RoutingHints                   routingHints       = new RoutingHints ();
 
         private final Map<Track, Chunk>        chunkMapping       = new HashMap<> ();
         private final Map<Channel, Track>      channelMapping     = new HashMap<> ();

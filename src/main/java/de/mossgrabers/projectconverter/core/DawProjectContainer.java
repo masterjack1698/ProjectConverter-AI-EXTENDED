@@ -26,6 +26,7 @@ public class DawProjectContainer implements Closeable
     private final MetaData    metadata;
     private final Project     project;
     private final IMediaFiles mediaFiles;
+    private final RoutingHints routingHints = new RoutingHints ();
 
 
     /**
@@ -90,6 +91,18 @@ public class DawProjectContainer implements Closeable
     public Project getProject ()
     {
         return this.project;
+    }
+
+
+    /**
+     * Get the optional routing hints (e.g. side-chain inputs) which cannot be stored in a
+     * DAWproject. Empty if the source format does not provide any.
+     *
+     * @return The routing hints
+     */
+    public RoutingHints getRoutingHints ()
+    {
+        return this.routingHints;
     }
 
 

@@ -9,6 +9,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,6 +30,9 @@ public class VstChunkHandler extends DeviceChunkHandler
 {
     private static final int     CHUNK_OPAQUE       = 0xFEED5EEE;
     private static final int     CHUNK_REGULAR      = 0xFEED5EEF;
+
+    /** Value of the "Plug-in bus size" setting if the main bus is fixed to stereo (0 = Auto). */
+    private static final int     BUS_SIZE_STEREO    = 2;
 
     private static final int     MAGIC1             = 0xDEADBEEF;
     private static final int     MAGIC2             = 0xDEADF00D;
@@ -52,6 +57,9 @@ public class VstChunkHandler extends DeviceChunkHandler
     private String               presetName;
     private String               programName;
 
+    /** First channel (zero based) of the stereo side-chain input pair, -1 if there is none. */
+    private int                  sidechainChannel   = -1;
+
 
     /**
      * Constructor.
@@ -63,6 +71,32 @@ public class VstChunkHandler extends DeviceChunkHandler
     {
         this.isVST2 = isVST2;
         this.deviceID = deviceID;
+    }
+
+
+    /**
+     * Set the track channel (zero based, first channel of a stereo pair) which should be mapped to
+     * the side-chain input of the VST3 plugin. If not set (or set to a value below 2) only the
+     * main stereo input is configured.
+     *
+     * @param firstChannel The first channel of the pair, e.g. 2 for channels 3/4
+     */
+    public void setSidechainChannel (final int firstChannel)
+    {
+        this.sidechainChannel = firstChannel;
+    }
+
+
+    /**
+     * Write the pin mask of one input pin (8 bytes, little endian, bit n = track channel n + 1).
+     *
+     * @param out The stream to write to
+     * @param channel The zero based track channel
+     * @throws IOException Could not write
+     */
+    private static void writePinMask (final OutputStream out, final int channel) throws IOException
+    {
+        out.write (ByteBuffer.allocate (8).order (ByteOrder.LITTLE_ENDIAN).putLong (1L << channel).array ());
     }
 
 
@@ -141,13 +175,22 @@ public class VstChunkHandler extends DeviceChunkHandler
         /** 0xFEED5EEE or 0xFEED5EEF for the ones with magic numbers set. */
         StreamHelper.writeIntLittleEndian (out, this.dataType);
 
-        // Only can support stereo - other info not available
-        final int numInputs = 2;
+        // Only can support stereo - other info not available. If a side-chain input is known,
+        // the 2 additional pins are mapped to the requested track channels, otherwise Reaper
+        // would always default to channels 3/4.
+        final boolean hasSidechain = !this.isVST2 && this.sidechainChannel >= 2 && this.sidechainChannel < 63;
+        final int numInputs = hasSidechain ? 4 : 2;
         final int numOutputs = 2;
 
         /** Number of input channels for routing. */
         StreamHelper.writeIntLittleEndian (out, numInputs);
-        out.write (CONNECTIONS);
+        writePinMask (out, 0);
+        writePinMask (out, 1);
+        if (hasSidechain)
+        {
+            writePinMask (out, this.sidechainChannel);
+            writePinMask (out, this.sidechainChannel + 1);
+        }
 
         /** Number of output channels for routing. */
         StreamHelper.writeIntLittleEndian (out, numOutputs);
@@ -160,7 +203,10 @@ public class VstChunkHandler extends DeviceChunkHandler
         final boolean isOpaque = this.dataType == CHUNK_OPAQUE;
         StreamHelper.writeIntLittleEndian (out, isOpaque ? 1 : 0);
         // Found: 100000, 100002, 10000C, 10FFFF
-        StreamHelper.writeIntLittleEndian (out, 0x100000);
+        // With 0x100000 Reaper ignores the bus size at the end of the chunk (footer), Reaper 7
+        // writes 0 itself. Only changed for plugins with a side-chain input, where the bus size
+        // is needed.
+        StreamHelper.writeIntLittleEndian (out, hasSidechain ? 0 : 0x100000);
 
         createLines (chunk, this.encoder.encode (out.toByteArray ()));
 
@@ -185,10 +231,23 @@ public class VstChunkHandler extends DeviceChunkHandler
         out.write (0);
         StreamHelper.writeString (out, this.presetName);
         out.write (0);
-        out.write (0x10);
-        out.write (0);
-        out.write (0);
-        out.write (0);
+        if (hasSidechain)
+        {
+            // The last byte stores the "Plug-in bus size" (0 = Auto, 2 = stereo). Fix it to
+            // stereo, otherwise multi-channel plugins (e.g. 7.1 on tracks with 8 channels) get a
+            // bigger main bus and the side-chain pins would be interpreted as main input pins.
+            out.write (0);
+            out.write (0);
+            out.write (0);
+            out.write (BUS_SIZE_STEREO);
+        }
+        else
+        {
+            out.write (0x10);
+            out.write (0);
+            out.write (0);
+            out.write (0);
+        }
         createLines (chunk, this.encoder.encode (out.toByteArray ()));
     }
 

@@ -694,14 +694,24 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
     // START TRACK SENDS CODE, MIGHT BE UNIFIED WITH PREVIOUS METHODS
     private static final double REAPER_AUX_MAX_LEVEL_DB = 12.0;
 
+    /** Sidechain gain can be raised above unity up to the maximum of a Reaper send (+12 dB). */
+    private static final double MAX_SIDECHAIN_GAIN_LINEAR = Math.pow (10.0, REAPER_AUX_MAX_LEVEL_DB / 20.0);
+
+    private static double clampSidechainGainLinear (final double gain)
+    {
+        if (!Double.isFinite (gain))
+            return 0.0;
+        return Math.max (0.0, Math.min (MAX_SIDECHAIN_GAIN_LINEAR, gain));
+    }
+
     /**
      * Calcola il valore da inserire in send.volume (con unit = Unit.LINEAR) affinché
      * ReaperCreator.convertVolume(..., 12) produca esattamente il guadagno lineare
-     * desiderato in [0.0, 1.0] (0 dB ceiling), senza modificare ReaperCreator.
+     * desiderato in [0.0, +12 dB], senza modificare ReaperCreator.
      */
     private static double toReaperSendVolumeParamValue (final double rawLinearGain)
     {
-        final double desiredLinear = clampSendGainLinear (rawLinearGain);
+        final double desiredLinear = clampSidechainGainLinear (rawLinearGain);
         if (desiredLinear <= 1e-9)
             return 0.0;
 
@@ -1296,7 +1306,7 @@ public class AbletonDetector extends AbstractCoreTask implements ISourceFormat
                         final Element volElem = findDirectChildElement (routedInputElem, "Volume");
                         final Double manualGain = volElem != null ? parseOptionalDoubleChild (volElem, "Manual") : null;
                         if (manualGain != null && Double.isFinite (manualGain.doubleValue ()))
-                            scGainLinear = clampSendGainLinear (manualGain.doubleValue ());
+                            scGainLinear = clampSidechainGainLinear (manualGain.doubleValue ());
                     }
 
                     pendingSidechains.add (new PendingSidechainLink (
